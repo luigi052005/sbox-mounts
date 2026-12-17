@@ -24,7 +24,8 @@ sealed class ModelLoader( string pakPath, ulong guid = 0 ) : ResourceLoader<Apex
 	{
 		bool single = guid != 0;
 		RPakFile pak;
-		if ( single ) pak = Host.Paks.Pin( System.IO.Path.GetFileName( pakPath ) );
+		var pakName = System.IO.Path.GetFileName( pakPath );
+		if ( single ) pak = ApexMount.IsPinnedPak( pakName ) ? Host.Paks.Pin( pakName ) : Host.Paks.Get( pakName );
 		else
 		{
 			try { pak = Host.OpenPak( System.IO.Path.GetFileName( pakPath ) ); }

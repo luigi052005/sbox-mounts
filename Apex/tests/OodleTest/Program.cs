@@ -1546,6 +1546,19 @@ if (args[0] == "--weapontest")
     }
     return 0;
 }
+if (args[0] == "--scantime")
+{
+    foreach (var f in args.Skip(1))
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew(); var dir = Path.GetDirectoryName(f); var stem = Path.GetFileNameWithoutExtension(f);
+        var patch = Path.Combine(dir, stem + "(01).rpak");
+        var pk = File.Exists(patch) ? RPakFile.OpenPatched(new FileRA(patch), l => new FileRA(Path.Combine(dir, stem + (l == 0 ? "" : $"({l:D2})") + ".rpak"))) : RPakFile.Open(new FileRA(f));
+        var opened = sw.Elapsed.TotalSeconds; var body = pk.Body; int n = 0;
+        foreach (var a in pk.Assets.Where(x => x.Type == "mdl_")) { try { int h = pk.Resolve(a.Head); int at = pk.Resolve(new RPakPtr(BitConverter.ToUInt32(body, h + 8), BitConverter.ToUInt32(body, h + 12))); if (at >= 0) n++; } catch { } }
+        Console.WriteLine($"{Path.GetFileName(f)}: opened {opened:F1}s, {n} names in {sw.Elapsed.TotalSeconds:F1}s total, resident {pk.ResidentBytes / 1048576} MB, patched {pk.IsPatched}");
+    }
+    return 0;
+}
 foreach (var path in args)
 {
     var p = RPakFile.Parse(File.ReadAllBytes(path));

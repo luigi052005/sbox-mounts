@@ -31,6 +31,7 @@ public sealed class ApexMount : BaseGameMount
 		if ( FileSystem is null || !FileSystem.DirectoryExists( PakDirectory ) )
 			return Task.CompletedTask;
 
+		var timer = System.Diagnostics.Stopwatch.StartNew();
 		foreach ( var file in FileSystem.FindFile( PakDirectory, "charm_*.rpak", false ) )
 		{
 			if ( file.Contains( '(' ) ) continue; // patch levels are applied to their base pak when it loads
@@ -47,50 +48,116 @@ public sealed class ApexMount : BaseGameMount
 			context.Add( ResourceType.Model, $"models/legends/{stem.Substring( SkinPrefix.Length )}.rmdl", new ModelLoader( $"{PakDirectory}/{file}" ) );
 		}
 
-		// weapons and their skins live in the shared paks (most under techart/mshop/weapons/class/<class>/<gun>/<gun>_base_w)
-		AddSharedModels( context, "common.rpak" );
-		AddSharedModels( context, "common_mp.rpak" );
+		// everything else lives in the shared paks (weapons mostly under techart/mshop/weapons/class/<class>/<gun>/<gun>_base_w) and in the map paks;
+		// a model that several of them hold is registered once, from the first
+		var shared = new List<string> { "common.rpak", "common_mp.rpak" };
+		var maps = FindFileNames( "mp_*.rpak" );
+		maps.Sort( StringComparer.Ordinal );
+		shared.AddRange( maps );
+		var registered = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
+		foreach ( var pakFile in shared ) AddSharedModels( context, pakFile, registered );
 
+		Log.Info( $"Apex: mounted in {timer.Elapsed.TotalSeconds:0.0}s" );
 		IsMounted = true;
 		return Task.CompletedTask;
 	}
 
-	/// <summary>Models that live in a big shared pak (weapons in common.rpak): one resource per model, found by the name stored in the asset header.</summary>
-	void AddSharedModels( MountContext context, string pakFile )
+	const string ModelNamesVersion = "1";
+
+	/// <summary>
+	/// Every model of a big shared pak with its name: (GUID, name). Reading the names means decoding the pak's header pages (several seconds for
+	/// common.rpak), so the list is cached under sbox-mounts/ and checked against the size of the pak and its patches, like the Respawn code does for its index.
+	/// </summary>
+	List<(ulong Guid, string Name)> ReadModelNames( string pakFile )
+	{
+		var cachePath = $"sbox-mounts/apex-models-{System.IO.Path.GetFileNameWithoutExtension( pakFile )}.bin";
+		var signature = PakSignature( pakFile );
+		try
+		{
+			if ( Sandbox.FileSystem.Data is { } data && data.FileExists( cachePath ) )
+			{
+				using var reader = new System.IO.BinaryReader( data.OpenRead( cachePath ) );
+				if ( reader.ReadString() == ModelNamesVersion && reader.ReadInt64() == signature )
+				{
+					int count = reader.ReadInt32();
+					var cached = new List<(ulong, string)>( count );
+					for ( int i = 0; i < count; i++ ) cached.Add( (reader.ReadUInt64(), reader.ReadString()) );
+					return cached;
+				}
+			}
+		}
+		catch ( Exception e ) when ( e is System.IO.IOException or UnauthorizedAccessException or System.IO.EndOfStreamException ) { }
+
+		var pak = IsPinnedPak( pakFile ) ? Paks.Pin( pakFile ) : Paks.Get( pakFile );
+		if ( pak is null ) return null;
+		var body = pak.Body;
+		var names = new List<(ulong, string)>();
+		foreach ( var asset in pak.Assets )
+		{
+			if ( asset.Type != "mdl_" ) continue;
+			var header = pak.GetHeader( asset );
+			if ( header.Length < 16 ) continue;
+			int at = pak.Resolve( new RPakPtr( BitConverter.ToUInt32( header.Slice( 8, 4 ) ), BitConverter.ToUInt32( header.Slice( 12, 4 ) ) ) );
+			if ( at < 0 ) continue;
+			int end = at;
+			while ( end < body.Length && end - at < 260 && body[end] != 0 ) end++;
+			names.Add( (asset.Guid, System.Text.Encoding.ASCII.GetString( body, at, end - at )) );
+		}
+
+		try
+		{
+			if ( Sandbox.FileSystem.Data is { } data )
+			{
+				data.CreateDirectory( "sbox-mounts" );
+				using var writer = new System.IO.BinaryWriter( data.OpenWrite( cachePath ) );
+				writer.Write( ModelNamesVersion );
+				writer.Write( signature );
+				writer.Write( names.Count );
+				foreach ( var (guid, name) in names ) { writer.Write( guid ); writer.Write( name ); }
+			}
+		}
+		catch ( Exception e ) when ( e is System.IO.IOException or UnauthorizedAccessException ) { Log.Trace( $"Apex: model names of {pakFile} were not cached: {e.Message}" ); }
+		return names;
+	}
+
+	List<string> FindFileNames( string pattern )
+	{
+		var list = new List<string>();
+		foreach ( var file in FileSystem.FindFile( PakDirectory, pattern, false ) )
+			if ( !file.Contains( '(' ) ) list.Add( file );
+		return list;
+	}
+
+	/// <summary>Whether a pak stays loaded for the whole session: the two shared paks every model's materials and textures come from.</summary>
+	internal static bool IsPinnedPak( string pakFile ) => pakFile.Equals( "common.rpak", StringComparison.OrdinalIgnoreCase ) || pakFile.Equals( "common_mp.rpak", StringComparison.OrdinalIgnoreCase );
+
+	/// <summary>Models that live in a big shared pak or a map pak: one resource per model at the game's own path, found by the name stored in the asset header.</summary>
+	void AddSharedModels( MountContext context, string pakFile, HashSet<string> registered )
 	{
 		try
 		{
-			var pak = Paks.Pin( pakFile );
-			if ( pak is null ) return;
-			var body = pak.Body;
+			var names = ReadModelNames( pakFile );
+			if ( names is null ) return;
 			int count = 0;
-			var seen = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
-			foreach ( var asset in pak.Assets )
+			foreach ( var (guid, name) in names )
 			{
-				if ( asset.Type != "mdl_" ) continue;
-				var header = pak.GetHeader( asset );
-				if ( header.Length < 16 ) continue;
-				int at = pak.Resolve( new RPakPtr( BitConverter.ToUInt32( header.Slice( 8, 4 ) ), BitConverter.ToUInt32( header.Slice( 12, 4 ) ) ) );
-				if ( at < 0 ) continue;
-				int end = at;
-				while ( end < body.Length && end - at < 260 && body[end] != 0 ) end++;
-				var name = System.Text.Encoding.ASCII.GetString( body, at, end - at );
-				if ( !IsWeaponPath( name ) ) continue;
+				// "mdl/..." is the game's model tree; "mdl_derived/loading_mdl/..." are the loading screens' own copies
+				if ( !name.StartsWith( "mdl/", StringComparison.OrdinalIgnoreCase ) ) continue;
+				var path = "models/" + name.Substring( 4 ).ToLowerInvariant();
+				if ( !registered.Add( path ) ) continue;
 				// like the other mounts: everything is registered, and what is not meant for the spawn list is flagged
 				var file = name.Substring( name.LastIndexOf( '/' ) + 1 );
 				ResourceFlags flags = default;
-				if ( name.Contains( "/arms/", StringComparison.OrdinalIgnoreCase ) || file.StartsWith( "ptpov_", StringComparison.OrdinalIgnoreCase ) || file.EndsWith( "_v.rmdl", StringComparison.OrdinalIgnoreCase ) || file.Contains( "_v_prop", StringComparison.OrdinalIgnoreCase ) || file.StartsWith( "v_", StringComparison.OrdinalIgnoreCase ) )
+				if ( IsWeaponPath( name ) && (name.Contains( "/arms/", StringComparison.OrdinalIgnoreCase ) || file.StartsWith( "ptpov_", StringComparison.OrdinalIgnoreCase ) || file.EndsWith( "_v.rmdl", StringComparison.OrdinalIgnoreCase ) || file.Contains( "_v_prop", StringComparison.OrdinalIgnoreCase ) || file.StartsWith( "v_", StringComparison.OrdinalIgnoreCase )) )
 					flags = ResourceFlags.DeveloperOnly; // first-person viewmodels carry the player's arms
 				else if ( IsEffect( name ) )
 					flags = ResourceFlags.Effect; // not solid, no physics: the sandbox gives these a handle
-				var path = "models/" + name.Substring( 4 ).ToLowerInvariant();
-				if ( !seen.Add( path ) ) continue;
-				context.Add( ResourceType.Model, path, new ModelLoader( $"{PakDirectory}/{pakFile}", asset.Guid ) { Flags = flags } );
+				context.Add( ResourceType.Model, path, new ModelLoader( $"{PakDirectory}/{pakFile}", guid ) { Flags = flags } );
 				count++;
 			}
-			Log.Trace( $"Apex: {count} weapon models from {pakFile}" );
+			Log.Trace( $"Apex: {count} models from {pakFile}" );
 		}
-		catch ( Exception e ) { Log.Warning( $"Apex: could not list the weapon models of {pakFile}: {e.Message}" ); }
+		catch ( Exception e ) { Log.Warning( $"Apex: could not list the models of {pakFile}: {e.Message}" ); }
 	}
 
 	/// <summary>A "weapons", "weapons_r2" or "weapons_r5" folder anywhere in the model's path.</summary>
@@ -104,7 +171,7 @@ public sealed class ApexMount : BaseGameMount
 	static bool IsEffect( string name ) =>
 		name.Contains( "shelleject", StringComparison.OrdinalIgnoreCase ) || name.Contains( "/bullets/", StringComparison.OrdinalIgnoreCase ) || name.Contains( "projectile", StringComparison.OrdinalIgnoreCase )
 		|| name.Contains( "exhaust", StringComparison.OrdinalIgnoreCase ) || name.Contains( "smear", StringComparison.OrdinalIgnoreCase ) || name.Contains( "swipe", StringComparison.OrdinalIgnoreCase )
-		|| name.Contains( "/fx_", StringComparison.OrdinalIgnoreCase );
+		|| name.Contains( "/fx_", StringComparison.OrdinalIgnoreCase ) || name.Contains( "/fx/", StringComparison.OrdinalIgnoreCase );
 
 	protected override void Shutdown()
 	{

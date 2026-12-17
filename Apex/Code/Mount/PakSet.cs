@@ -72,6 +72,17 @@ sealed class PakSet( ApexMount mount )
 		}
 	}
 
+	/// <summary>A pak from the cache (opened at its newest patch level), or null. Unlike <see cref="Pin"/> it can be evicted when the cache is full.</summary>
+	public RPakFile Get( string fileName )
+	{
+		lock ( gate )
+		{
+			EnsureNames();
+			int at = Array.BinarySearch( names, fileName, StringComparer.Ordinal );
+			return at < 0 ? null : Load( at );
+		}
+	}
+
 	void BuildIndex()
 	{
 		EnsureNames();
@@ -168,7 +179,7 @@ sealed class PakSet( ApexMount mount )
 				{
 					int old = loadOrder.Dequeue();
 					if ( pinned.Contains( old ) ) continue;
-					if ( loaded.Remove( old, out var dropped ) ) dropped.Dispose();
+					loaded.Remove( old ); // not disposed: a loader on another thread may still be reading from it, its files close with the object
 				}
 				return pak;
 			}
