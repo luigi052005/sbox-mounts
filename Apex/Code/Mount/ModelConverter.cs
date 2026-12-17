@@ -102,11 +102,60 @@ static class ModelConverter
 		Log.Trace( $"Apex: {name} joints {model.Physics.Joints.Count}, max pivot gap {pivot:F3}, max frame rotation mismatch {rotErr:F3}" );
 	}
 
+	/// <summary>Studio axes (Y up) to the model's (x forward): the same cyclic permutation the bones use.</summary>
+	static Vector3 ToModel( float x, float y, float z ) => new( z, x, y );
+
+	static void AddAttachments( ModelBuilder builder, ApexSkeleton skeleton, ModelAsset.ApexAttachment[] attachments )
+	{
+		if ( attachments is null ) return;
+		var used = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
+		foreach ( var attachment in attachments )
+		{
+			if ( attachment.Bone < 0 || attachment.Bone >= skeleton.BoneCount || !used.Add( attachment.Name ) ) continue;
+			// like the Source mount: forward and up come from the matrix columns, here after the permutation
+			var forward = ToModel( attachment.Axes[0], attachment.Axes[1], attachment.Axes[2] );
+			var up = ToModel( attachment.Axes[6], attachment.Axes[7], attachment.Axes[8] );
+			var rotation = Vector3.Cross( forward, up ).LengthSquared >= 1e-12f ? Rotation.LookAt( forward, up ) : Rotation.Identity;
+			builder.AddAttachment( attachment.Name, ToModel( attachment.Position[0], attachment.Position[1], attachment.Position[2] ), rotation, BoneName( skeleton, attachment.Bone ) );
+		}
+	}
+
+	static void AddHitboxes( ModelBuilder builder, ApexSkeleton skeleton, ModelAsset.ApexHitbox[] hitboxes, string surface )
+	{
+		if ( hitboxes is not { Length: > 0 } ) return;
+		var set = builder.AddHitboxSet( "default" );
+		for ( int i = 0; i < hitboxes.Length; i++ )
+		{
+			var box = hitboxes[i];
+			if ( box.Bone >= skeleton.BoneCount ) continue;
+			var min = ToModel( box.Min[0], box.Min[1], box.Min[2] );
+			var max = ToModel( box.Max[0], box.Max[1], box.Max[2] );
+			var target = set.AddBox( $"hitbox_{i}", BoneName( skeleton, box.Bone ), new BBox( min, max ) );
+			target.WithSurface( surface ).AddTag( $"hitgroup_{box.Group}" );
+			var tag = box.Group switch { 0 => "generic", 1 => "head", 2 => "chest", 3 => "stomach", 4 => "left_arm", 5 => "right_arm", 6 => "left_leg", 7 => "right_leg", 10 => "gear", _ => null };
+			if ( tag != null ) target.AddTag( tag );
+		}
+	}
+
 	static string BoneName( ApexSkeleton skeleton, int i ) => skeleton.Names is { } names ? names[i] : $"bone_{i}";
 
-	public static Model Build( string name, ModelMesh[] meshes, Material[] materials = null, ApexSkeleton skeleton = null )
+	/// <summary>The engine's own physics surface that stands in for an Apex surface property (Apex has no surface table of its own that is decoded).</summary>
+	public static string SurfaceName( string property ) => property?.ToLowerInvariant() switch
 	{
-		var builder = Model.Builder.WithName( name );
+		"flesh" => "flesh",
+		"grenade" => "grenade",
+		"wood" => "wood",
+		"glass" => "glass",
+		"rubber" => "rubber",
+		"plastic" => "plastic",
+		string s when s.StartsWith( "metal" ) || s is "weapon" or "ammo_box" || s.StartsWith( "shellcasing" ) => "metal",
+		_ => "default"
+	};
+
+	public static Model Build( string name, ModelMesh[] meshes, Material[] materials = null, ApexSkeleton skeleton = null, ModelAsset.ApexAttachment[] attachments = null, ModelAsset.ApexHitbox[] hitboxes = null, string surfaceProperty = null )
+	{
+		var surface = SurfaceName( surfaceProperty );
+		var builder = Model.Builder.WithName( name ).WithSurface( surface );
 		BBox? total = null;
 
 		var driver = skeleton is not null ? Ragdoll.Drivers( skeleton ) : null;
@@ -169,7 +218,9 @@ static class ModelConverter
 				bones[i] = new ModelBuilder.Bone( BoneName( skeleton, i ), p >= 0 ? BoneName( skeleton, p ) : null, position, rotation ) { Bounds = BBox.FromPositionAndSize( Vector3.Zero, 8f ) };
 			}
 			builder.AddBones( bones );
-			try { Ragdoll.Build( builder, skeleton, name ); }
+			AddAttachments( builder, skeleton, attachments );
+			AddHitboxes( builder, skeleton, hitboxes, surface );
+			try { Ragdoll.Build( builder, skeleton, name, surface ); }
 			catch ( Exception e ) { Log.Warning( $"Apex: {name} ragdoll failed: {e}" ); }
 		}
 
@@ -235,7 +286,7 @@ static class Ragdoll
 		return driver;
 	}
 
-	public static void Build( ModelBuilder builder, ApexSkeleton sk, string model )
+	public static void Build( ModelBuilder builder, ApexSkeleton sk, string model, string surface = null )
 	{
 		if ( sk.Names is null ) { Log.Warning( $"Apex: {model} has no bone names, no ragdoll" ); return; }
 		var index = new Dictionary<string, int>();
@@ -262,7 +313,7 @@ static class Ragdoll
 			var p0 = pose.PointToLocal( pose.Position );
 			var p1 = pose.PointToLocal( endWorld );
 			if ( p0.Distance( p1 ) < 0.5f ) p1 = p0 + Vector3.Up * 0.5f;
-			var body = builder.AddBody( mass, null, sk.Names[bone] ).SetBindPose( pose ).SetDamping( 0.1f, 0.6f );
+			var body = builder.AddBody( mass, surface is null ? null : Surface.FindByName( surface ), sk.Names[bone] ).SetBindPose( pose ).SetDamping( 0.1f, 0.6f );
 			body.AddCapsule( new Capsule( p0, p1, radius ) );
 			totalMass += mass;
 

@@ -1441,6 +1441,111 @@ if (args[0] == "--mdlnames")
     }
     Console.WriteLine($"{shown} of {total} match"); return 0;
 }
+if (args[0] == "--patchinfo")
+{
+    foreach (var f in args.Skip(1))
+    {
+        var file = File.ReadAllBytes(f); var body = RPakLoader.ReadBody(file, out var h);
+        Console.WriteLine($"{Path.GetFileName(f)}: patchIndex {h.PatchIndex} pages {h.PageCount} assets {h.AssetCount} dsz {h.DecompressedSize} csz {h.CompressedSize} flags {h.Flags:x} body {body?.Length}");
+        if (body != null) { Console.Write("  prefix: "); for (int i = 0; i < 0x30; i++) Console.Write($"{body[i]:x2}" + (i % 4 == 3 ? " " : "")); Console.WriteLine(); Console.WriteLine($"  streamSize {BitConverter.ToInt32(body, 0)} firstPage {BitConverter.ToInt32(body, 4)}"); }
+    }
+    return 0;
+}
+if (args[0] == "--patchtest")
+{
+    // --patchtest <paks dir> <stem> [filter]: rebuild <stem>(01).rpak and check every mdl_ name reads as text
+    var dir = args[1]; var stem = args[2]; string filter = args.Length > 3 ? args[3] : "mdl/weapons";
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    var pak = RPakFile.OpenPatched(new FileRA(Path.Combine(dir, stem + "(01).rpak")), l => new FileRA(Path.Combine(dir, stem + (l == 0 ? "" : $"({l:D2})") + ".rpak")));
+    Console.WriteLine($"opened in {sw.Elapsed.TotalSeconds:F1}s: pages {pak.Pages.Length}, assets {pak.Assets.Length}, patched {pak.IsPatched}");
+    var body = pak.Body; int mdl = 0, good = 0, bad = 0, matched = 0; var shown = new List<string>();
+    foreach (var a in pak.Assets.Where(x => x.Type == "mdl_"))
+    {
+        mdl++;
+        try {
+            int h = pak.Resolve(a.Head); int n = pak.Resolve(new RPakPtr(BitConverter.ToUInt32(body, h + 8), BitConverter.ToUInt32(body, h + 12)));
+            int e = n; while (body[e] != 0 && e - n < 300) e++;
+            var name = System.Text.Encoding.ASCII.GetString(body, n, e - n);
+            if (name.StartsWith("mdl/") && name.EndsWith(".rmdl") && name.All(c => c >= 32 && c < 127)) { good++; if (name.Contains(filter, StringComparison.OrdinalIgnoreCase)) { matched++; if (shown.Count < 5) shown.Add(name); } } else { bad++; if (bad <= 3) Console.WriteLine("  bad name: " + name.Substring(0, Math.Min(60, name.Length))); }
+        } catch (Exception ex) { bad++; if (bad <= 3) Console.WriteLine("  error: " + ex.Message); }
+    }
+    Console.WriteLine($"mdl_ {mdl}: good names {good}, bad {bad}, matching '{filter}' {matched} in {sw.Elapsed.TotalSeconds:F1}s");
+    foreach (var s in shown) Console.WriteLine("  " + s);
+    return 0;
+}
+if (args[0] == "--surfaces")
+{
+    // --surfaces <pak file> [filter]: the surface property of every model in the pak
+    var pk = RPakFile.Open(new FileRA(args[1])); var body = pk.Body; var counts = new SortedDictionary<string, int>(); string filter = args.Length > 2 ? args[2] : "";
+    foreach (var a in pk.Assets.Where(x => x.Type == "mdl_"))
+    {
+        try {
+            int h = pk.Resolve(a.Head); int n = pk.Resolve(new RPakPtr(BitConverter.ToUInt32(body, h + 8), BitConverter.ToUInt32(body, h + 12))); int e = n; while (body[e] != 0 && e - n < 300) e++;
+            var name = System.Text.Encoding.ASCII.GetString(body, n, e - n); if (!name.Contains(filter, StringComparison.OrdinalIgnoreCase)) continue;
+            var s = ModelAsset.Read(pk, a).ReadSurfaceProp(pk) ?? "(none)"; counts[s] = counts.GetValueOrDefault(s) + 1;
+        } catch { }
+    }
+    foreach (var kv in counts.OrderByDescending(k => k.Value).Take(25)) Console.WriteLine($"{kv.Value,5} {kv.Key}");
+    return 0;
+}
+if (args[0] == "--gameplay")
+{
+    var pk = RPakFile.Open(new FileRA(args[1]));
+    foreach (var a in pk.Assets.Where(x => x.Type == "mdl_"))
+    {
+        var m = ModelAsset.Read(pk, a); var sk = m.ReadSkeleton(pk); if (sk == null) continue;
+        var (att, hit) = m.ReadGameplayData(pk, sk.BoneCount);
+        Console.WriteLine($"model: bones {sk.BoneCount}, attachments {att.Length}, hitboxes {hit.Length}, surface {m.ReadSurfaceProp(pk)}");
+        foreach (var t in att.Take(14)) Console.WriteLine($"  att {t.Name,-14} bone {sk.Names[t.Bone],-18} pos {t.Position[0]:F1},{t.Position[1]:F1},{t.Position[2]:F1}");
+        foreach (var h in hit) Console.WriteLine($"  box group {h.Group} bone {sk.Names[h.Bone],-18} size {h.Max[0]-h.Min[0]:F1} x {h.Max[1]-h.Min[1]:F1} x {h.Max[2]-h.Min[2]:F1}");
+    }
+    return 0;
+}
+if (args[0] == "--mdlsurvey")
+{
+    // --mdlsurvey <paks dir> <out file>: pak<TAB>model name for every mdl_ in every pak (newest patch level applied where there is one)
+    var dir = args[1]; using var outw = new StreamWriter(args[2]); int paks = 0, models = 0;
+    foreach (var f in Directory.GetFiles(dir, "*.rpak").Where(x => !Path.GetFileName(x).Contains("(")).OrderBy(x => x))
+    {
+        try {
+            var stem = Path.GetFileNameWithoutExtension(f); RPakFile pk;
+            RPakFile tables = RPakFile.ParseTables(new FileRA(f)); if (!tables.Assets.Any(a => a.Type == "mdl_")) continue;
+            var patch = Path.Combine(dir, stem + "(01).rpak");
+            pk = File.Exists(patch) ? RPakFile.OpenPatched(new FileRA(patch), l => new FileRA(Path.Combine(dir, stem + (l == 0 ? "" : $"({l:D2})") + ".rpak"))) : RPakFile.Open(new FileRA(f));
+            var body = pk.Body; paks++;
+            foreach (var a in pk.Assets.Where(x => x.Type == "mdl_"))
+            {
+                try { int h = pk.Resolve(a.Head); int n = pk.Resolve(new RPakPtr(BitConverter.ToUInt32(body, h + 8), BitConverter.ToUInt32(body, h + 12))); int e = n; while (body[e] != 0 && e - n < 300) e++;
+                    outw.WriteLine(Path.GetFileName(f) + "\t" + System.Text.Encoding.ASCII.GetString(body, n, e - n)); models++; } catch { }
+            }
+            outw.Flush(); pk = null; GC.Collect();
+        } catch (Exception ex) { outw.WriteLine("#error\t" + Path.GetFileName(f) + "\t" + ex.Message); }
+    }
+    Console.WriteLine($"{paks} paks, {models} models"); return 0;
+}
+if (args[0] == "--weapontest")
+{
+    // --weapontest <paks dir> [name part]: load a model from the patched common.rpak and, when the base pak has it too, compare the two
+    var dir = args[1]; var want = args.Length > 2 ? args[2] : "r301_base_w";
+    var cache = new Dictionary<string, StarpakFile>();
+    StarpakFile Open(string rel) { var full = Path.GetFullPath(Path.Combine(dir, "..", "..", rel.Replace('\\', '/'))); if (!File.Exists(full)) return null; if (!cache.TryGetValue(full, out var s)) cache[full] = s = new StarpakFile(new FileRA(full)); return s; }
+    string NameOf(RPakFile pk, RPakAsset a) { var b = pk.Body; int h = pk.Resolve(a.Head); int n = pk.Resolve(new RPakPtr(BitConverter.ToUInt32(b, h + 8), BitConverter.ToUInt32(b, h + 12))); int e = n; while (b[e] != 0 && e - n < 300) e++; return System.Text.Encoding.ASCII.GetString(b, n, e - n); }
+    var patched = RPakFile.OpenPatched(new FileRA(Path.Combine(dir, "common(01).rpak")), l => new FileRA(Path.Combine(dir, "common" + (l == 0 ? "" : $"({l:D2})") + ".rpak")));
+    RPakAsset? found = null; string full2 = null;
+    foreach (var a in patched.Assets.Where(x => x.Type == "mdl_")) { var nm = NameOf(patched, a); if (nm.Contains(want, StringComparison.OrdinalIgnoreCase)) { found = a; full2 = nm; break; } }
+    if (found == null) { Console.WriteLine("not found"); return 1; }
+    var meshes = ModelAsset.Read(patched, found.Value).LoadMeshes(patched, Open);
+    Console.WriteLine($"{full2}: {meshes.Length} meshes, vertices {meshes.Sum(m => m.VertexCount)}");
+    foreach (var m in meshes) { float[] mn = { 1e9f, 1e9f, 1e9f }, mx = { -1e9f, -1e9f, -1e9f }; for (int i = 0; i < m.VertexCount; i++) for (int k = 0; k < 3; k++) { var v = m.Positions[i * 3 + k]; mn[k] = Math.Min(mn[k], v); mx[k] = Math.Max(mx[k], v); } Console.WriteLine($"  mesh verts {m.VertexCount} tris {m.Indices.Length / 3} size {mx[0]-mn[0]:F1} x {mx[1]-mn[1]:F1} x {mx[2]-mn[2]:F1}"); }
+    var baseFile = RPakFile.Open(new FileRA(Path.Combine(dir, "common.rpak")));
+    foreach (var a in baseFile.Assets.Where(x => x.Type == "mdl_" && x.Guid == found.Value.Guid))
+    {
+        var other = ModelAsset.Read(baseFile, a).LoadMeshes(baseFile, Open);
+        bool same = other.Length == meshes.Length && other.Zip(meshes).All(t => t.First.VertexCount == t.Second.VertexCount && t.First.Positions.AsSpan().SequenceEqual(t.Second.Positions) && t.First.Indices.AsSpan().SequenceEqual(t.Second.Indices));
+        Console.WriteLine($"  base pak has the same model: geometry identical = {same}");
+    }
+    return 0;
+}
 foreach (var path in args)
 {
     var p = RPakFile.Parse(File.ReadAllBytes(path));

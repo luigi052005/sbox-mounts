@@ -11,7 +11,6 @@ sealed class PakSet( ApexMount mount )
 {
 	readonly Dictionary<ulong, int> index = new();
 	readonly Dictionary<int, RPakFile> loaded = new();
-	readonly Dictionary<int, StreamRandomAccess> open = new(); // file handles of lazily read paks, kept for as long as the pak is cached
 	readonly Queue<int> loadOrder = new();
 	string[] names = Array.Empty<string>();
 	readonly object gate = new();
@@ -41,8 +40,7 @@ sealed class PakSet( ApexMount mount )
 	{
 		lock ( gate )
 		{
-			foreach ( var handle in open.Values ) handle.Dispose();
-			open.Clear();
+			foreach ( var pak in loaded.Values ) pak.Dispose();
 			loaded.Clear();
 			loadOrder.Clear();
 			pinned.Clear();
@@ -103,7 +101,7 @@ sealed class PakSet( ApexMount mount )
 			if ( !FileSystem.Data.FileExists( CacheFile ) ) return false;
 			using var reader = new BinaryReader( FileSystem.Data.OpenRead( CacheFile ) );
 			if ( reader.ReadInt32() != CacheVersion || reader.ReadInt32() != names.Length ) return false;
-			foreach ( var name in names ) if ( reader.ReadString() != name || reader.ReadInt64() != mount.FileSystem.FileSize( $"{ApexMount.PakDirectory}/{name}" ) ) return false;
+			foreach ( var name in names ) if ( reader.ReadString() != name || reader.ReadInt64() != mount.PakSignature( name ) ) return false;
 			int count = reader.ReadInt32();
 			for ( int i = 0; i < count; i++ ) index[reader.ReadUInt64()] = reader.ReadInt32();
 			Log.Trace( $"Apex: loaded the texture index from cache ({index.Count} entries)" );
@@ -120,7 +118,7 @@ sealed class PakSet( ApexMount mount )
 			using var writer = new BinaryWriter( FileSystem.Data.OpenWrite( CacheFile ) );
 			writer.Write( CacheVersion );
 			writer.Write( names.Length );
-			foreach ( var name in names ) { writer.Write( name ); writer.Write( mount.FileSystem.FileSize( $"{ApexMount.PakDirectory}/{name}" ) ); }
+			foreach ( var name in names ) { writer.Write( name ); writer.Write( mount.PakSignature( name ) ); }
 			writer.Write( index.Count );
 			foreach ( var pair in index ) { writer.Write( pair.Key ); writer.Write( pair.Value ); }
 		}
@@ -144,30 +142,37 @@ sealed class PakSet( ApexMount mount )
 		return false;
 	}
 
+	const long ResidentBudget = 512L << 20;
+
+	long ResidentBytes()
+	{
+		long total = 0;
+		foreach ( var at in loadOrder ) if ( loaded.TryGetValue( at, out var pak ) ) total += pak.ResidentBytes;
+		return total;
+	}
+
 	RPakFile Load( int at )
 	{
 		lock ( gate )
 		{
 			if ( loaded.TryGetValue( at, out var cached ) ) return cached;
-			StreamRandomAccess access = null;
 			try
 			{
-				access = mount.OpenRandomAccess( $"{ApexMount.PakDirectory}/{names[at]}" );
-				var pak = RPakFile.Open( access );
-				if ( pak.IsLazy ) { open[at] = access; access = null; }
+				var pak = mount.OpenPak( names[at] );
+				if ( pak is null ) return null;
 				loaded[at] = pak;
 				if ( !pinned.Contains( at ) ) loadOrder.Enqueue( at );
-				while ( loadOrder.Count > 6 )
+				// like the Respawn code in SourceEngine, a pak is only kept for as long as it is needed: oldest first, once the decoded bytes of the paks
+				// that are not pinned pass the budget (or there are more than a handful of them)
+				while ( loadOrder.Count > 1 && (loadOrder.Count > 6 || ResidentBytes() > ResidentBudget) )
 				{
 					int old = loadOrder.Dequeue();
 					if ( pinned.Contains( old ) ) continue;
-					loaded.Remove( old );
-					if ( open.Remove( old, out var handle ) ) handle.Dispose();
+					if ( loaded.Remove( old, out var dropped ) ) dropped.Dispose();
 				}
 				return pak;
 			}
 			catch ( Exception e ) { Log.Warning( $"Apex: could not load {names[at]}: {e.Message}" ); return null; }
-			finally { access?.Dispose(); }
 		}
 	}
 }

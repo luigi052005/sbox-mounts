@@ -510,6 +510,98 @@ public sealed class ModelAsset
 		catch ( Exception ) { return null; }
 	}
 
+	/// <summary>
+	/// The model's Source style surface property ("flesh", "metal", ...): the string that follows the model's own "name.rmdl" string in the studio blob.
+	/// Null when there is none.
+	/// </summary>
+	public string ReadSurfaceProp( RPakFile pak )
+	{
+		try
+		{
+			var studio = pak.Body.AsSpan( _studioAt, _studioEnd - _studioAt );
+			int limit = Math.Min( studio.Length, 8192 );
+			bool afterName = false;
+			for ( int i = 0; i < limit; )
+			{
+				int e = i;
+				while ( e < limit && studio[e] >= 32 && studio[e] < 127 ) e++;
+				if ( e < limit && studio[e] == 0 && e - i >= 3 )
+				{
+					var token = System.Text.Encoding.ASCII.GetString( studio.Slice( i, e - i ) );
+					if ( afterName ) return token.All( c => char.IsLower( c ) || char.IsDigit( c ) || c == '_' ) ? token : null;
+					if ( token.EndsWith( ".rmdl", StringComparison.Ordinal ) ) afterName = true;
+				}
+				i = e + 1;
+			}
+		}
+		catch ( Exception ) { }
+		return null;
+	}
+
+	/// <summary>An attachment point: a name, the bone it rides on, and its local frame as the studio stores it (Y up; axes are the matrix columns).</summary>
+	public sealed record ApexAttachment( string Name, int Bone, float[] Position, float[] Axes );
+
+	/// <summary>A hitbox: a bone local box (studio axes) and its hit group (1 head, 2 chest, 3 stomach, 4/5 arms, 6/7 legs).</summary>
+	public sealed record ApexHitbox( int Bone, int Group, float[] Min, float[] Max );
+
+	/// <summary>
+	/// Attachments and the default hitbox set of the studio blob. The header holds the attachment count (a byte at 0x83) and offset (u16 at 0x84);
+	/// 56 byte records follow: name offset (low 16 bits, relative to the record) and bone (high 16 bits), flags, then a 3x4 matrix (rotation columns,
+	/// translation last). The hitbox set sits right behind them: name and box count, the box offset, then 32 byte boxes (bone, group, min, max, name).
+	/// </summary>
+	static float Float( ReadOnlySpan<byte> s, int at ) => BitConverter.ToSingle( s.Slice( at, 4 ) );
+
+	public (ApexAttachment[] Attachments, ApexHitbox[] Hitboxes) ReadGameplayData( RPakFile pak, int boneCount )
+	{
+		var attachments = new List<ApexAttachment>();
+		var hitboxes = new List<ApexHitbox>();
+		try
+		{
+			var studio = pak.Body.AsSpan( _studioAt, _studioEnd - _studioAt );
+			if ( studio.Length < 0x90 ) return (attachments.ToArray(), hitboxes.ToArray());
+			int count = studio[0x83];
+			int offset = BinaryPrimitives.ReadUInt16LittleEndian( studio.Slice( 0x84 ) );
+			for ( int k = 0; k < count && offset + 56 * (k + 1) <= studio.Length; k++ )
+			{
+				int a = offset + 56 * k;
+				uint word = BinaryPrimitives.ReadUInt32LittleEndian( studio.Slice( a ) );
+				int bone = (int)(word >> 16), name = a + (int)(word & 0xFFFF);
+				if ( bone >= boneCount || name <= 0 || name >= studio.Length ) continue;
+				int end = name;
+				while ( end < studio.Length && studio[end] >= 32 && studio[end] < 127 ) end++;
+				if ( end >= studio.Length || studio[end] != 0 || end - name < 2 ) continue;
+				var axes = new float[9];
+				var position = new float[3];
+				// the matrix is stored row by row: [r00 r01 r02 tx][r10 ...][r20 ...]
+				for ( int row = 0; row < 3; row++ )
+				{
+					for ( int col = 0; col < 3; col++ ) axes[col * 3 + row] = Float( studio, a + 8 + row * 16 + col * 4 );
+					position[row] = Float( studio, a + 8 + row * 16 + 12 );
+				}
+				if ( axes.Concat( position ).Any( v => !float.IsFinite( v ) ) ) continue;
+				attachments.Add( new ApexAttachment( System.Text.Encoding.ASCII.GetString( studio.Slice( name, end - name ) ), bone, position, axes ) );
+			}
+
+			int set = offset + 56 * count;
+			if ( set + 12 <= studio.Length )
+			{
+				int boxes = (int)(BinaryPrimitives.ReadUInt32LittleEndian( studio.Slice( set ) ) >> 16);
+				int first = set + (int)BinaryPrimitives.ReadUInt32LittleEndian( studio.Slice( set + 4 ) );
+				for ( int i = 0; i < boxes && i < 256 && first + 32 * (i + 1) <= studio.Length; i++ )
+				{
+					int b = first + 32 * i;
+					int bone = BinaryPrimitives.ReadUInt16LittleEndian( studio.Slice( b ) ), group = BinaryPrimitives.ReadUInt16LittleEndian( studio.Slice( b + 2 ) );
+					var min = new[] { Float( studio, b + 4 ), Float( studio, b + 8 ), Float( studio, b + 12 ) };
+					var max = new[] { Float( studio, b + 16 ), Float( studio, b + 20 ), Float( studio, b + 24 ) };
+					if ( bone >= boneCount || min.Concat( max ).Any( v => !float.IsFinite( v ) || MathF.Abs( v ) > 4096 ) || min[0] > max[0] || min[1] > max[1] || min[2] > max[2] ) continue;
+					hitboxes.Add( new ApexHitbox( bone, group, min, max ) );
+				}
+			}
+		}
+		catch ( Exception ) { }
+		return (attachments.ToArray(), hitboxes.ToArray());
+	}
+
 	/// <summary>The raw decoded vertex group (kept for skinning data).</summary>
 	public byte[] VertexGroup { get; private set; }
 

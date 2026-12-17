@@ -27,7 +27,7 @@ sealed class ModelLoader( string pakPath, ulong guid = 0 ) : ResourceLoader<Apex
 		if ( single ) pak = Host.Paks.Pin( System.IO.Path.GetFileName( pakPath ) );
 		else
 		{
-			try { pak = RPakFile.Parse( Host.FileSystem.ReadAllBytes( pakPath ) ); }
+			try { pak = Host.OpenPak( System.IO.Path.GetFileName( pakPath ) ); }
 			catch ( NotSupportedException ) { return null; }
 		}
 		if ( pak is null ) return null; // patch paks: the edit stream is not decoded, the base pak is used instead
@@ -55,6 +55,7 @@ sealed class ModelLoader( string pakPath, ulong guid = 0 ) : ResourceLoader<Apex
 			var allMaterials = new List<Material>();
 			// the skeleton of the one model that contributes meshes (several models would have different skeletons and bone ids: then the result stays static)
 			ApexSkeleton skeleton = null;
+			ModelAsset skeletonModel = null, lastModel = null;
 			int skeletons = 0;
 			// a skin pak holds the world model and the first-person viewmodel (its own arms): only the world model is shown, unless it is all there is
 			bool anyWorld = !single && pak.Assets.Any( a => a.Type == "mdl_" && !SafeIsViewModel( pak, a ) );
@@ -85,13 +86,19 @@ sealed class ModelLoader( string pakPath, ulong guid = 0 ) : ResourceLoader<Apex
 					allMaterials.Add( material );
 					if ( modelSkeleton?.Remap is not null ) meshes[m].BuildSkin( modelSkeleton.Remap, modelSkeleton.BoneCount );
 				}
-				if ( allMeshes.Count > firstMesh ) { skeleton = modelSkeleton; skeletons++; }
+				if ( allMeshes.Count > firstMesh ) { skeleton = modelSkeleton; skeletonModel = model; lastModel = model; skeletons++; }
 			}
-			if ( allMeshes.Count > 0 ) return ModelConverter.Build( Path, allMeshes.ToArray(), allMaterials.ToArray(), !single && skeletons == 1 && allMeshes.Any( m => m.BoneIds is not null ) ? skeleton : null );
+			if ( allMeshes.Count > 0 )
+			{
+				var skinned = !single && skeletons == 1 && allMeshes.Any( m => m.BoneIds is not null ) ? skeleton : null;
+				var (attachments, hitboxes) = skinned is not null ? skeletonModel.ReadGameplayData( pak, skinned.BoneCount ) : (null, null);
+				return ModelConverter.Build( Path, allMeshes.ToArray(), allMaterials.ToArray(), skinned, attachments, hitboxes, lastModel?.ReadSurfaceProp( pak ) );
+			}
 		}
 		finally
 		{
 			foreach ( var access in opened.Values ) access.Dispose();
+			if ( !single ) pak.Dispose();
 		}
 
 		return null;

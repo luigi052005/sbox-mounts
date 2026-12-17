@@ -8,5 +8,4 @@
 - Verify the secondary bone-weight decode (extras block) and the knee/elbow hinge direction in game.
 - Normals from the file (currently computed from triangles), LODs.
 - Weapons (`wepn`, `mdl_` in common paks) and maps (props in `mp_*` paks).
-- Patch paks (`name(01).rpak`): edit stream not decoded.
 - Remove the per-spawn diagnostic logging in `ModelConverter.Diagnose`.

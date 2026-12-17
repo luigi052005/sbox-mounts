@@ -34,7 +34,7 @@ public readonly record struct RPakAsset(
 /// count, base pak compressed/decompressed size) + a complete table set (starpak refs ... extra) describing the FINAL pages, followed by an edit
 /// stream (about 0x8c bytes, bit-packed, not decoded) and only the data of the pages that are new. The base pak stays usable as is.
 /// </summary>
-public sealed class RPakFile
+public sealed partial class RPakFile
 {
 	public RPakHeaderV8 Header { get; private set; }
 	public byte[] Body { get; private set; }
@@ -208,6 +208,7 @@ public sealed class RPakFile
 	{
 		if ( p.Page >= (uint)Pages.Length || p.Offset > Pages[p.Page].Size ) return -1;
 		if ( lazySource != null ) EnsureRange( pageStart[p.Page], (int)Pages[p.Page].Size );
+		if ( patchPlan != null ) BuildPatchedPage( (int)p.Page );
 		return pageStart[p.Page] + (int)p.Offset;
 	}
 

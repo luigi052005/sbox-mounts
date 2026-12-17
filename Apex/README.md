@@ -11,7 +11,7 @@ Personal use. The Oodle port (`Code/Oodle`) is derived from ooz (GPL-3.0).
 - Ragdoll for humanoid legend skins: 16 capsule bodies with ball/hinge joints. Bones are given to the model builder in model space, as the SourceEngine mount does.
 
 ## Not done
-See [TODO.md](TODO.md): face morphs, animations, weapons, maps, normals from the file, LODs, patch paks.
+See [TODO.md](TODO.md): face morphs, animations, maps, normals from the file, LODs. Patch paks are applied; weapons come from common.rpak and common_mp.rpak.
 
 ## Compile check (the real mount compiler, whitelist on, unsafe off)
     cd "<steam>\steamapps\common\sbox"

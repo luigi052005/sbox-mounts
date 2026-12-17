@@ -35,10 +35,13 @@ Fixed:
 - Index cache: Respawn code in SourceEngine keeps it under `sbox-mounts/` with a (name, size) signature per pak. Apex used its own folder and names only (stale after a game update).
 - `ResourceFlags`: helper models are registered and flagged (`DeveloperOnly` for viewmodels and arms, `Effect` for shell ejects, projectiles and smears), not dropped.
 - Physics: no hull on rigid models (see MOUNT_CONVENTIONS above and the memory note): the spawner adds the box collider itself.
-Open (reference code already exists in `SourceEngine/Code/Formats/Respawn/`, Titanfall 2 RPak v7):
-- Patch paks: `RPakFile.cs`/`RPakPatcher.cs` there load the newest pak of each family and rebuild pages through the patch stream. Apex v8 patches are skipped (stale content). Adapt the patcher.
-- Memory: `RespawnAssets.Extract` decompresses a pak once, copies out what materials/textures need and drops the pak. Apex keeps whole decoded paks (6 cached + common.rpak pinned).
-- Asset lookup by name: the `RPakFile.Guid(name)` hash maps a material name to its GUID. Apex looks materials up by an index scan.
-- Surfaces: other mounts set a physics surface (`WithSurface`) so impacts sound right. Apex sets none (strings like "flesh" exist in the studio data).
-- Metadata/hitboxes/attachments: GoldSrc and SourceEngine add them; Apex does not.
-- Model paths: Source/GoldSrc register the game's own path; Apex legends and charms use pak file names (their real paths would need every pak opened at mount).
+Fixed in the second pass:
+- Patch paks: `RPakPatcher` is a port of the Respawn mount's patcher (Titanfall 2). The v8 patch has the same layout (8 byte prefix, 16 bytes per older pak, a u16 level each, then the final tables, the edit stream and only the new pages). Because common.rpak is 1.5 GB, the stream is played once into per-page segments (`RPakPatcher.PlanPage`) and a page is only built when `Resolve` reaches it (`RPakFile.Patched.cs`). `ApexMount.OpenPak` opens the newest patch level of a family. Checked on common(01): 19,597 pages rebuilt, every model name readable, geometry of unchanged models identical to the base pak.
+- Memory: the pak cache evicts by decoded bytes (`RPakFile.ResidentBytes`, 512 MB budget) instead of holding six whole paks. Pinned shared paks stay.
+- Surfaces: the model's own surface property (the string after `name.rmdl` in the studio blob) maps to the engine's builtin surfaces and is used for the ragdoll bodies and hitboxes.
+- Attachments and hitboxes (legend skins): decoded from the studio blob (`ModelAsset.ReadGameplayData`): header byte 0x83 = attachment count, u16 0x84 = offset, 56 byte records; the default hitbox set follows them, 32 byte boxes with the Source hit groups. Axes use the same permutation as the bones.
+- Weapons: the real guns live at `techart/mshop/weapons/class/<class>/<gun>/<gun>_base_w` (and `_v` viewmodels) in common.rpak and common_mp.rpak, so the filter is a `/weapons/`, `/weapons_r2/` or `/weapons_r5/` path segment (about 1,900 models, 1,050 world models).
+Still open:
+- Hitboxes, attachments and bones for rigid weapons (they have no skeleton in the builder).
+- Asset lookup by name with the `RPakFile.Guid(name)` hash instead of an index scan.
+- Legends and charms are registered by pak file name, not by their game path.
