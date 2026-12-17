@@ -1559,6 +1559,118 @@ if (args[0] == "--scantime")
     }
     return 0;
 }
+if (args[0] == "--loadone")
+{
+    // --loadone <pak file> <name part>...: read the models with this name part and show the exception, if any
+    var f = args[1]; var dir = Path.GetDirectoryName(f); var stem = Path.GetFileNameWithoutExtension(f);
+    var cache = new Dictionary<string, StarpakFile>();
+    StarpakFile Open(string rel) { var full = Path.GetFullPath(Path.Combine(dir, "..", "..", rel.Replace('\\', '/'))); if (!File.Exists(full)) { Console.WriteLine("  missing starpak " + rel); return null; } if (!cache.TryGetValue(full, out var s)) cache[full] = s = new StarpakFile(new FileRA(full)); return s; }
+    var patch = Path.Combine(dir, stem + "(01).rpak");
+    var pk = File.Exists(patch) ? RPakFile.OpenPatched(new FileRA(patch), l => new FileRA(Path.Combine(dir, stem + (l == 0 ? "" : $"({l:D2})") + ".rpak"))) : RPakFile.Open(new FileRA(f));
+    foreach (var a in pk.Assets.Where(x => x.Type == "mdl_"))
+    {
+        var b = pk.Body; int h = pk.Resolve(a.Head); int n = pk.Resolve(new RPakPtr(BitConverter.ToUInt32(b, h + 8), BitConverter.ToUInt32(b, h + 12))); int e = n; while (b[e] != 0 && e - n < 300) e++;
+        var nm = System.Text.Encoding.ASCII.GetString(b, n, e - n);
+        if (!args.Skip(2).Any(w => nm.Contains(w, StringComparison.OrdinalIgnoreCase))) continue;
+        try { var ms = ModelAsset.Read(pk, a).LoadMeshes(pk, Open); if (Environment.GetEnvironmentVariable("APEX_RAW") != null) foreach (var m in ms.Take(1)) { Console.WriteLine($"  stride {m.Stride} extra {m.StrideExtra} verts {m.VertexCount} tris {m.Indices.Length / 3} flags {m.Flags:x}"); for (int i = 0; i < 8; i++) Console.WriteLine("    " + BitConverter.ToString(m.Raw, i * m.Stride, m.Stride)); Console.WriteLine("    idx " + string.Join(" ", m.Indices.Take(24))); }
+          if (Environment.GetEnvironmentVariable("APEX_DUMP") is string dumpDir) { var sbd = new System.Text.StringBuilder(); int vo = 0; foreach (var m in ms) { for (int i = 0; i < m.VertexCount; i++) sbd.AppendLine(FormattableString.Invariant($"v {m.Positions[i * 3]} {m.Positions[i * 3 + 1]} {m.Positions[i * 3 + 2]}")); for (int i = 0; i + 2 < m.Indices.Length; i += 3) sbd.AppendLine($"f {vo + m.Indices[i] + 1} {vo + m.Indices[i + 1] + 1} {vo + m.Indices[i + 2] + 1}"); vo += m.VertexCount; } File.WriteAllText(Path.Combine(dumpDir, Path.GetFileName(nm) + ".obj"), sbd.ToString()); } float lo = 1e9f, hi = -1e9f; foreach (var m in ms) for (int i = 0; i < m.Positions.Length; i++) { lo = Math.Min(lo, m.Positions[i]); hi = Math.Max(hi, m.Positions[i]); } Console.WriteLine($"{nm}: {ms.Length} meshes, verts {ms.Sum(m => m.VertexCount)}, coord range {lo:F1}..{hi:F1}, flags {string.Join(",", ms.Select(m => m.Flags.ToString("x")))}"); if (args.Length > 2 && (nm.Contains("vistas") || nm.Contains("stadium_screen") || nm.Contains("grass_panel"))) foreach (var m in ms) { var q = new float[3][]; for (int ax = 0; ax < 3; ax++) { q[ax] = Enumerable.Range(0, m.VertexCount).Select(i => m.Positions[i * 3 + ax]).OrderBy(v => v).ToArray(); } Console.WriteLine($"     p0/p5/p50/p95/p100 x {q[0][0]:F0}/{q[0][q[0].Length / 20]:F0}/{q[0][q[0].Length / 2]:F0}/{q[0][q[0].Length * 19 / 20]:F0}/{q[0][^1]:F0}  y {q[1][0]:F0}/{q[1][q[1].Length / 20]:F0}/{q[1][q[1].Length / 2]:F0}/{q[1][q[1].Length * 19 / 20]:F0}/{q[1][^1]:F0}  z {q[2][0]:F0}/{q[2][q[2].Length / 20]:F0}/{q[2][q[2].Length / 2]:F0}/{q[2][q[2].Length * 19 / 20]:F0}/{q[2][^1]:F0}"); } if (false) foreach (var m in ms) Console.WriteLine($"     mesh v{m.VertexCount} t{m.Indices.Length / 3} stride {m.Stride}"); }
+        catch (Exception ex) { Console.WriteLine($"{nm}: {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace?.Split('\n').FirstOrDefault()}"); }
+    }
+    return 0;
+}
+if (args[0] == "--vgdebug")
+{
+    var f = args[1]; var dir = Path.GetDirectoryName(f); var stem = Path.GetFileNameWithoutExtension(f);
+    var patch = Path.Combine(dir, stem + "(01).rpak");
+    var pk = File.Exists(patch) ? RPakFile.OpenPatched(new FileRA(patch), l => new FileRA(Path.Combine(dir, stem + (l == 0 ? "" : $"({l:D2})") + ".rpak"))) : RPakFile.Open(new FileRA(f));
+    foreach (var a in pk.Assets.Where(x => x.Type == "mdl_"))
+    {
+        var b = pk.Body; int h = pk.Resolve(a.Head); int n = pk.Resolve(new RPakPtr(BitConverter.ToUInt32(b, h + 8), BitConverter.ToUInt32(b, h + 12))); int e = n; while (b[e] != 0 && e - n < 300) e++;
+        var nm = System.Text.Encoding.ASCII.GetString(b, n, e - n);
+        if (!nm.Contains(args[2], StringComparison.OrdinalIgnoreCase)) continue;
+        var m = ModelAsset.Read(pk, a);
+        var t = typeof(ModelAsset); var fl = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        ulong so = (ulong)t.GetField("_starpakOffset", fl).GetValue(m); int studioAt = (int)t.GetField("_studioAt", fl).GetValue(m), studioEnd = (int)t.GetField("_studioEnd", fl).GetValue(m);
+        Console.WriteLine($"{nm}: starpak offset {so:x}, index {so & 0xFFF}, refs {pk.StarpakRefs.Length}, studio {studioEnd - studioAt} bytes");
+        var sp = new StarpakFile(new FileRA(Path.GetFullPath(Path.Combine(dir, "..", "..", pk.StarpakRefs[(int)(so & 0xFFF)].Replace('\\', '/')))));
+        long off = (long)(so & ~0xFFFul); var blk = sp.ReadBlock(off);
+        Console.WriteLine($"  block at {off:x}: size {sp.SizeAt(off)}, read {blk.Length}, first bytes {BitConverter.ToString(blk, 0, Math.Min(24, blk.Length))}");
+        var studio = pk.Body.AsSpan(studioAt, studioEnd - studioAt);
+        { var seen = new HashSet<uint>(); int hits = 0;
+          for (int i = 0; i + 4 <= studio.Length; i++) { uint y = BitConverter.ToUInt32(studio.Slice(i)); if (y < 64 || y > (1u << 22) || !seen.Add(y)) continue; var buf = new byte[y]; if (Apex.Oodle.Oodle.TryDecompress(blk, buf, out int w) && w > 0) { { var sa = studio.ToArray(); var sb = new System.Text.StringBuilder(); for (int k = -6; k < 6; k++) if (i + 4 * k >= 0 && i + 4 * k + 4 <= sa.Length) sb.Append((4 * k) + ":" + BitConverter.ToUInt32(sa, i + 4 * k) + " "); Console.WriteLine("  around: " + sb); } Console.WriteLine($"  RAW {y} at {i} decompresses ({w}); head {BitConverter.ToString(buf, 0, 16)}"); try { var pm = ModelAsset.ParseVertexGroup(buf, null); Console.WriteLine($"  parsed {pm.Length} meshes"); } catch (Exception ex) { Console.WriteLine($"  parse: {ex.GetType().Name}: {ex.Message}"); for (int q = 0x20; q < 0x20 + 4 * 0x30; q += 4) Console.Write(BitConverter.ToUInt32(buf, q).ToString("x") + (q % 0x30 == 0x1c ? "\n    " : " ")); Console.WriteLine(); } if (++hits > 5) break; } }
+          Console.WriteLine($"  scan: {seen.Count} distinct values, {hits} decode"); }
+        int shown = 0;
+        for (int i = 0; i + 8 <= studio.Length && shown < 0; i++)
+        {
+            uint x = BitConverter.ToUInt32(studio.Slice(i)), y = BitConverter.ToUInt32(studio.Slice(i + 4));
+            if (x > 0 && y > x && y < (1u << 26) && y < 64u * x && ((x + 5 + 0xFFF) & ~0xFFFu) <= sp.SizeAt(off))
+            {
+                var buf = new byte[y]; bool ok = Apex.Oodle.Oodle.TryDecompress(blk, buf, out int w);
+                Console.WriteLine($"  cand at {i}: comp {x} raw {y} decompress {ok} ({w}); head {BitConverter.ToString(buf, 0, Math.Min(16, buf.Length))}");
+                shown++;
+            }
+        }
+    }
+    return 0;
+}
+if (args[0] == "--failsurvey")
+{
+    // --failsurvey <pak file>...: try to read the meshes of every model, count the failures by message
+    foreach (var f in args.Skip(1))
+    {
+        var dir = Path.GetDirectoryName(f); var stem = Path.GetFileNameWithoutExtension(f);
+        var cache = new Dictionary<string, StarpakFile>();
+        StarpakFile Open(string rel) { var full = Path.GetFullPath(Path.Combine(dir, "..", "..", rel.Replace('\\', '/'))); if (!File.Exists(full)) return null; if (!cache.TryGetValue(full, out var s)) cache[full] = s = new StarpakFile(new FileRA(full)); return s; }
+        var patch = Path.Combine(dir, stem + "(01).rpak");
+        var pk = File.Exists(patch) ? RPakFile.OpenPatched(new FileRA(patch), l => new FileRA(Path.Combine(dir, stem + (l == 0 ? "" : $"({l:D2})") + ".rpak"))) : RPakFile.Open(new FileRA(f));
+        int ok = 0, nul = 0; var errs = new Dictionary<string, (int n, string ex)>();
+        foreach (var a in pk.Assets.Where(x => x.Type == "mdl_"))
+        {
+            string nm = "?"; try { var b = pk.Body; int h = pk.Resolve(a.Head); int n = pk.Resolve(new RPakPtr(BitConverter.ToUInt32(b, h + 8), BitConverter.ToUInt32(b, h + 12))); int e = n; while (b[e] != 0 && e - n < 300) e++; nm = System.Text.Encoding.ASCII.GetString(b, n, e - n); } catch { }
+            var swm = System.Diagnostics.Stopwatch.StartNew();
+            try { var ms = ModelAsset.Read(pk, a).LoadMeshes(pk, Open); if (ms == null) nul++; else ok++; }
+            catch (Exception ex) { var k = ex.GetType().Name + ": " + System.Text.RegularExpressions.Regex.Replace(ex.Message, @"\d+", "N"); errs.TryGetValue(k, out var c); errs[k] = (c.n + 1, c.ex ?? nm); Console.WriteLine($"  FAIL {k} {nm}"); }
+            if (swm.ElapsedMilliseconds > 1000) Console.WriteLine($"  slow {swm.ElapsedMilliseconds} ms: {nm}");
+        }
+        Console.WriteLine($"{Path.GetFileName(f)}: ok {ok}, null {nul}, failed {errs.Values.Sum(v => v.n)}");
+        foreach (var kv in errs.OrderByDescending(k => k.Value.n)) Console.WriteLine($"   {kv.Value.n,5}  {kv.Key}   e.g. {kv.Value.ex}");
+    }
+    return 0;
+}
+if (args[0] == "--vistamat")
+{
+    var dir = args[1]; var cm = RPakFile.Open(new FileRA(Path.Combine(dir, "common_mp.rpak")));
+    var all = new Dictionary<ulong, string>();
+    foreach (var nm in new[] { "common.rpak", "common_mp.rpak" }) { var pk0 = nm == "common_mp.rpak" ? cm : RPakFile.OpenPatched(new FileRA(Path.Combine(dir, "common(01).rpak")), l => new FileRA(Path.Combine(dir, "common" + (l == 0 ? "" : $"({l:D2})") + ".rpak"))); foreach (var a in pk0.Assets.Where(x => x.Type == "matl")) all[a.Guid] = nm; }
+    int shown = 0;
+    foreach (var a in cm.Assets.Where(x => x.Type == "mdl_"))
+    {
+        var b = cm.Body; int h = cm.Resolve(a.Head); int n = cm.Resolve(new RPakPtr(BitConverter.ToUInt32(b, h + 8), BitConverter.ToUInt32(b, h + 12))); int e = n; while (b[e] != 0 && e - n < 300) e++;
+        var nm = System.Text.Encoding.ASCII.GetString(b, n, e - n); if (!nm.StartsWith("mdl/vistas/") || shown++ > 3) continue;
+        var m = ModelAsset.Read(cm, a); var table = m.FindMaterialTable(cm); var pm = m.FindMeshMaterials(cm, 8);
+        { var st = typeof(ModelAsset).GetField("_studioAt", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance); int sa = (int)st.GetValue(m), se = (int)typeof(ModelAsset).GetField("_studioEnd", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).GetValue(m); var s = cm.Body.AsSpan(sa, se - sa).ToArray();
+          for (int q = 0; q + 60 <= s.Length; q += 4) if (BitConverter.ToUInt16(s, q + 2) == 0 && BitConverter.ToUInt32(s, q + 4) == 0 && BitConverter.ToUInt16(s, q + 22) == 1 && BitConverter.ToUInt32(s, q + 24) == 0) { var sb = new System.Text.StringBuilder(); for (int r = 0; r < 9; r++) sb.Append($"[{BitConverter.ToUInt16(s, q + r * 20)},{BitConverter.ToUInt16(s, q + r * 20 + 2)},{BitConverter.ToUInt32(s, q + r * 20 + 4)}] "); Console.WriteLine($"  rec at {q}: {sb}"); } }
+        Console.WriteLine($"{nm}: {table.Length} materials; per mesh {(pm == null ? "none" : string.Join(",", pm))}");
+        foreach (var g in table) Console.WriteLine($"   {g:x} -> {(all.TryGetValue(g, out var w) ? "found in " + w : "NOT FOUND in common/common_mp")}");
+    }
+    return 0;
+}
+if (args[0] == "--bounds")
+{
+    var f = args[1]; var dir = Path.GetDirectoryName(f); var stem = Path.GetFileNameWithoutExtension(f);
+    var patch = Path.Combine(dir, stem + "(01).rpak");
+    var pk = File.Exists(patch) ? RPakFile.OpenPatched(new FileRA(patch), l => new FileRA(Path.Combine(dir, stem + (l == 0 ? "" : $"({l:D2})") + ".rpak"))) : RPakFile.Open(new FileRA(f));
+    foreach (var a in pk.Assets.Where(x => x.Type == "mdl_"))
+    {
+        var b = pk.Body; int h = pk.Resolve(a.Head); int n = pk.Resolve(new RPakPtr(BitConverter.ToUInt32(b, h + 8), BitConverter.ToUInt32(b, h + 12))); int e = n; while (b[e] != 0 && e - n < 300) e++;
+        var nm = System.Text.Encoding.ASCII.GetString(b, n, e - n); if (!nm.Contains(args[2], StringComparison.OrdinalIgnoreCase)) continue;
+        var hdr = pk.GetHeader(a).ToArray(); var sb = new System.Text.StringBuilder(); for (int k = 0x28; k + 4 <= Math.Min(hdr.Length, 0x58); k += 4) sb.Append($"{k:x}:{BitConverter.ToSingle(hdr, k):G6} "); 
+        var m = ModelAsset.Read(pk, a); var t = typeof(ModelAsset); var fl = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance; int sa = (int)t.GetField("_studioAt", fl).GetValue(m);
+        var st = new System.Text.StringBuilder(); for (int k = 0x18; k < 0x70; k += 4) st.Append($"{k:x}:{BitConverter.ToSingle(pk.Body, sa + k):G6} ");
+        Console.WriteLine($"{nm}\n  header floats: {sb}\n  studio floats: {st}");
+    }
+    return 0;
+}
 foreach (var path in args)
 {
     var p = RPakFile.Parse(File.ReadAllBytes(path));

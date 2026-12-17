@@ -489,12 +489,16 @@ public sealed class ModelAsset
 		if ( cands.Count == 0 ) throw new InvalidOperationException( "mdl_ stream sizes not found in the studio blob." );
 
 		byte[] vg = null;
+		// one scratch buffer for all the attempts (most candidates are not stream sizes at all)
+		uint maxRaw = 0;
+		foreach ( var cand in cands ) if ( cand.raw > maxRaw ) maxRaw = cand.raw;
+		var scratch = new byte[maxRaw];
 		for ( int c = cands.Count - 1; c >= 0 && vg == null; c-- )
 		{
-			var buf = new byte[cands[c].raw];
+			var buf = scratch.AsSpan( 0, (int)cands[c].raw );
 			if ( !Apex.Oodle.Oodle.TryDecompress( block, buf, out _ ) ) continue;
 			if ( !LooksLikeVertexGroup( buf, _packedBounds ) ) continue;
-			vg = buf;
+			vg = buf.ToArray();
 			CompressedSize = (int)cands[c].comp;
 			RawSize = (int)cands[c].raw;
 		}
@@ -625,7 +629,30 @@ public sealed class ModelAsset
 		int meshCount = (int)BinaryPrimitives.ReadUInt32LittleEndian( vg.Slice( 8 ) );
 		// the mesh entries start at 0x0C + u32[3]: 0x10 in the common header (u32[3] = 4), 0x20 in the longer variant (0x03000200 / u32[3] = 0x14)
 		long eb = 0x0C + (long)BinaryPrimitives.ReadUInt32LittleEndian( vg.Slice( 12 ) );
-		if ( meshCount <= 0 || meshCount > 64 || eb < 0x10 || eb > 0x100 || eb + meshCount * 0x30 > vg.Length )
+		if ( meshCount <= 0 || meshCount > 64 )
+			throw new NotSupportedException( $"unsupported vertex group (mesh count {meshCount})." );
+		// some groups start with empty placeholder entries (flags 0, no vertices, no stride): the real meshes follow them
+		while ( meshCount > 1 && eb + meshCount * 0x30 <= vg.Length && BinaryPrimitives.ReadUInt32LittleEndian( vg.Slice( (int)eb, 4 ) ) == 0
+			&& BinaryPrimitives.ReadUInt32LittleEndian( vg.Slice( (int)eb + 8, 4 ) ) == 0 && BinaryPrimitives.ReadUInt16LittleEndian( vg.Slice( (int)eb + 12, 2 ) ) == 0 )
+			{ eb += 0x30; meshCount--; } // the placeholder is counted in the header's mesh count
+		try { return ParseVertexGroupAt( vg, packedBounds, meshCount, eb ); }
+		catch ( Exception e ) when ( e is NotSupportedException or InvalidOperationException or ArgumentOutOfRangeException )
+		{
+			// the kit pieces of the maps and the vistas put an extra 0x20 bytes (a small table) before the mesh entries: the table's
+			// position is not stored where the formula looks, so the 16 byte aligned positions are tried, and the first that parses wins
+			for ( long at = 0x10; at <= 0x100; at += 0x10 )
+			{
+				if ( at == eb ) continue;
+				try { return ParseVertexGroupAt( vg, packedBounds, meshCount, at ); }
+				catch ( Exception inner ) when ( inner is NotSupportedException or InvalidOperationException or ArgumentOutOfRangeException ) { }
+			}
+			throw;
+		}
+	}
+
+	static ModelMesh[] ParseVertexGroupAt( ReadOnlySpan<byte> vg, float[] packedBounds, int meshCount, long eb )
+	{
+		if ( eb < 0x10 || eb > 0x200 || eb + meshCount * 0x30 > vg.Length )
 			throw new NotSupportedException( $"unsupported vertex group (mesh count {meshCount})." );
 
 		var meshes = new ModelMesh[meshCount];
@@ -654,12 +681,31 @@ public sealed class ModelAsset
 
 			var pos = new float[nv * 3];
 			var uv = new float[nv * 2];
+			// Some models (the map's own pieces, the vistas) store plain float32 positions in the same field order instead of the 64 bit pack.
+			// They are recognised by the floats all lying inside the model's own bounding box, which random packed bits practically never do.
+			bool floatPositions = packedBounds != null;
+			for ( int i = 0; i < nv && floatPositions; i++ )
+			{
+				var rec = vg.Slice( (int)vs + i * stride, 12 );
+				for ( int k = 0; k < 3 && floatPositions; k++ )
+				{
+					float value = BitConverter.Int32BitsToSingle( BinaryPrimitives.ReadInt32LittleEndian( rec.Slice( k * 4 ) ) );
+					float low = packedBounds[k], extent = packedBounds[3 + k], slack = extent * 0.01f + 1f;
+					floatPositions = float.IsFinite( value ) && value >= low - slack && value <= low + extent + slack;
+				}
+			}
 			for ( int i = 0; i < nv; i++ )
 			{
 				var rec = vg.Slice( (int)vs + i * stride, stride );
 				ulong q = BinaryPrimitives.ReadUInt64LittleEndian( rec );
 				float a, b, c;
-				if ( (flags & 1) != 0 && packedBounds != null )
+				if ( floatPositions )
+				{
+					a = BitConverter.Int32BitsToSingle( BinaryPrimitives.ReadInt32LittleEndian( rec ) );
+					b = BitConverter.Int32BitsToSingle( BinaryPrimitives.ReadInt32LittleEndian( rec.Slice( 4 ) ) );
+					c = BitConverter.Int32BitsToSingle( BinaryPrimitives.ReadInt32LittleEndian( rec.Slice( 8 ) ) );
+				}
+				else if ( (flags & 1) != 0 && packedBounds != null )
 				{
 					// bounds-relative: the pack spans the model's header bounding box (fields are 21, 21 and 22 bits)
 					a = packedBounds[0] + packedBounds[3] * ((int)(q & 0x1FFFFF) / 2097152f);

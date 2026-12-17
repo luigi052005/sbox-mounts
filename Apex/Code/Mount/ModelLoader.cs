@@ -20,6 +20,12 @@ sealed class ModelLoader( string pakPath, ulong guid = 0 ) : ResourceLoader<Apex
 		catch ( Exception ) { return false; }
 	}
 
+	/// <summary>
+	/// Longest side in the game's units (inches) a model may have to be offered in the spawn list: about 500 m. Bigger ones (vistas, stadium screens) still load,
+	/// which maps need, but the sandbox gives every model without physics a box collider and rigid body of its size, which stalls the physics engine.
+	/// </summary>
+	internal const float MaxModelSize = 20000f;
+
 	object LoadCore()
 	{
 		bool single = guid != 0;

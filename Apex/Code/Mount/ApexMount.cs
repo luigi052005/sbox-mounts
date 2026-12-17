@@ -62,13 +62,13 @@ public sealed class ApexMount : BaseGameMount
 		return Task.CompletedTask;
 	}
 
-	const string ModelNamesVersion = "1";
+	const string ModelNamesVersion = "2";
 
 	/// <summary>
 	/// Every model of a big shared pak with its name: (GUID, name). Reading the names means decoding the pak's header pages (several seconds for
 	/// common.rpak), so the list is cached under sbox-mounts/ and checked against the size of the pak and its patches, like the Respawn code does for its index.
 	/// </summary>
-	List<(ulong Guid, string Name)> ReadModelNames( string pakFile )
+	List<(ulong Guid, string Name, float Size)> ReadModelNames( string pakFile )
 	{
 		var cachePath = $"sbox-mounts/apex-models-{System.IO.Path.GetFileNameWithoutExtension( pakFile )}.bin";
 		var signature = PakSignature( pakFile );
@@ -80,8 +80,8 @@ public sealed class ApexMount : BaseGameMount
 				if ( reader.ReadString() == ModelNamesVersion && reader.ReadInt64() == signature )
 				{
 					int count = reader.ReadInt32();
-					var cached = new List<(ulong, string)>( count );
-					for ( int i = 0; i < count; i++ ) cached.Add( (reader.ReadUInt64(), reader.ReadString()) );
+					var cached = new List<(ulong, string, float)>( count );
+					for ( int i = 0; i < count; i++ ) cached.Add( (reader.ReadUInt64(), reader.ReadString(), reader.ReadSingle()) );
 					return cached;
 				}
 			}
@@ -91,7 +91,7 @@ public sealed class ApexMount : BaseGameMount
 		var pak = IsPinnedPak( pakFile ) ? Paks.Pin( pakFile ) : Paks.Get( pakFile );
 		if ( pak is null ) return null;
 		var body = pak.Body;
-		var names = new List<(ulong, string)>();
+		var names = new List<(ulong, string, float)>();
 		foreach ( var asset in pak.Assets )
 		{
 			if ( asset.Type != "mdl_" ) continue;
@@ -101,7 +101,11 @@ public sealed class ApexMount : BaseGameMount
 			if ( at < 0 ) continue;
 			int end = at;
 			while ( end < body.Length && end - at < 260 && body[end] != 0 ) end++;
-			names.Add( (asset.Guid, System.Text.Encoding.ASCII.GetString( body, at, end - at )) );
+			// the longest side of the model's bounding box (header +0x3C..+0x48), to keep map-sized backdrops out of the spawn list
+			float size = 0;
+			if ( header.Length >= 0x48 )
+				for ( int k = 0; k < 3; k++ ) { var extent = BitConverter.ToSingle( header.Slice( 0x3C + k * 4, 4 ) ); if ( float.IsFinite( extent ) && extent > size ) size = extent; }
+			names.Add( (asset.Guid, System.Text.Encoding.ASCII.GetString( body, at, end - at ), size) );
 		}
 
 		try
@@ -113,7 +117,7 @@ public sealed class ApexMount : BaseGameMount
 				writer.Write( ModelNamesVersion );
 				writer.Write( signature );
 				writer.Write( names.Count );
-				foreach ( var (guid, name) in names ) { writer.Write( guid ); writer.Write( name ); }
+				foreach ( var (guid, name, size) in names ) { writer.Write( guid ); writer.Write( name ); writer.Write( size ); }
 			}
 		}
 		catch ( Exception e ) when ( e is System.IO.IOException or UnauthorizedAccessException ) { Log.Trace( $"Apex: model names of {pakFile} were not cached: {e.Message}" ); }
@@ -139,7 +143,7 @@ public sealed class ApexMount : BaseGameMount
 			var names = ReadModelNames( pakFile );
 			if ( names is null ) return;
 			int count = 0;
-			foreach ( var (guid, name) in names )
+			foreach ( var (guid, name, size) in names )
 			{
 				// "mdl/..." is the game's model tree; "mdl_derived/loading_mdl/..." are the loading screens' own copies
 				if ( !name.StartsWith( "mdl/", StringComparison.OrdinalIgnoreCase ) ) continue;
@@ -150,6 +154,8 @@ public sealed class ApexMount : BaseGameMount
 				ResourceFlags flags = default;
 				if ( IsWeaponPath( name ) && (name.Contains( "/arms/", StringComparison.OrdinalIgnoreCase ) || file.StartsWith( "ptpov_", StringComparison.OrdinalIgnoreCase ) || file.EndsWith( "_v.rmdl", StringComparison.OrdinalIgnoreCase ) || file.Contains( "_v_prop", StringComparison.OrdinalIgnoreCase ) || file.StartsWith( "v_", StringComparison.OrdinalIgnoreCase )) )
 					flags = ResourceFlags.DeveloperOnly; // first-person viewmodels carry the player's arms
+				else if ( size > ModelLoader.MaxModelSize )
+					flags = ResourceFlags.DeveloperOnly; // backdrop scale (vistas, stadium screens): they load (maps need them) but spawning one as a prop would freeze the physics engine
 				else if ( IsEffect( name ) )
 					flags = ResourceFlags.Effect; // not solid, no physics: the sandbox gives these a handle
 				context.Add( ResourceType.Model, path, new ModelLoader( $"{PakDirectory}/{pakFile}", guid ) { Flags = flags } );
