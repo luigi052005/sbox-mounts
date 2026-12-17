@@ -77,18 +77,18 @@ static class ModelConverter
 				if ( e > maxPos ) { maxPos = e; worst = i; }
 			}
 		}
-		Log.Info( $"Apex: {name} bones {bones.Count}/{n}, renamed/reordered {misnamed}, world position error max {maxPos:F3} (bone {worst}), local position error max {maxLocal:F3}" );
+		Log.Trace( $"Apex: {name} bones {bones.Count}/{n}, renamed/reordered {misnamed}, world position error max {maxPos:F3} (bone {worst}), local position error max {maxLocal:F3}" );
 		foreach ( var i in new[] { 4, 5, 20 } )
-			if ( i < bones.Count ) Log.Info( $"Apex:   bone {i} {bones[i].Name} wants {want[i].Position} {want[i].Rotation.Angles()} got {got[i].Position} {got[i].Rotation.Angles()}" );
+			if ( i < bones.Count ) Log.Trace( $"Apex:   bone {i} {bones[i].Name} wants {want[i].Position} {want[i].Rotation.Angles()} got {got[i].Position} {got[i].Rotation.Angles()}" );
 		var parts = model.Physics?.Parts;
-		if ( parts is null ) { Log.Info( $"Apex: {name} has no physics parts" ); return; }
+		if ( parts is null ) { Log.Trace( $"Apex: {name} has no physics parts" ); return; }
 		float partErr = 0;
 		foreach ( var part in parts )
 		{
 			int bi = bones.ToList().FindIndex( x => x.Name == part.BoneName );
 			if ( bi >= 0 ) partErr = MathF.Max( partErr, part.Transform.Position.Distance( want[bi].Position ) );
 		}
-		Log.Info( $"Apex: {name} physics parts {parts.Count}, part-to-bone position error max {partErr:F3}" );
+		Log.Trace( $"Apex: {name} physics parts {parts.Count}, part-to-bone position error max {partErr:F3}" );
 		float pivot = 0, rotErr = 0; int k = 0;
 		foreach ( var joint in model.Physics.Joints )
 		{
@@ -97,9 +97,9 @@ static class ModelConverter
 			float pe = a.Position.Distance( b.Position );
 			float re = MathF.Abs( Vector3.Dot( a.Rotation.Forward, b.Rotation.Forward ) - 1 ) + MathF.Abs( Vector3.Dot( a.Rotation.Up, b.Rotation.Up ) - 1 );
 			pivot = MathF.Max( pivot, pe ); rotErr = MathF.Max( rotErr, re );
-			if ( k++ < 4 ) Log.Info( $"Apex:   joint {joint.Type} {parts[joint.Body1].BoneName}->{parts[joint.Body2].BoneName} pivot gap {pe:F3} swing {joint.EnableSwingLimit} twist {joint.EnableTwistLimit} collide {joint.EnableCollision}" );
+			if ( k++ < 4 ) Log.Trace( $"Apex:   joint {joint.Type} {parts[joint.Body1].BoneName}->{parts[joint.Body2].BoneName} pivot gap {pe:F3} swing {joint.EnableSwingLimit} twist {joint.EnableTwistLimit} collide {joint.EnableCollision}" );
 		}
-		Log.Info( $"Apex: {name} joints {model.Physics.Joints.Count}, max pivot gap {pivot:F3}, max frame rotation mismatch {rotErr:F3}" );
+		Log.Trace( $"Apex: {name} joints {model.Physics.Joints.Count}, max pivot gap {pivot:F3}, max frame rotation mismatch {rotErr:F3}" );
 	}
 
 	static string BoneName( ApexSkeleton skeleton, int i ) => skeleton.Names is { } names ? names[i] : $"bone_{i}";
@@ -173,8 +173,11 @@ static class ModelConverter
 			catch ( Exception e ) { Log.Warning( $"Apex: {name} ragdoll failed: {e}" ); }
 		}
 
+		// Rigid models carry no physics of their own: the spawner then gives the prop a box collider and a rigidbody. A hull built here made
+		// the model report one physics part, which skips that fallback and left weapons with no working collision.
 		if ( total is { } viewBounds ) builder.WithViewBounds( viewBounds );
 		var result = builder.Create();
+		if ( skeleton is null ) Log.Trace( $"Apex: {name} rigid, physics parts {result.Physics?.Parts.Count ?? -1}, size {result.Bounds.Size}" );
 		if ( skeleton is not null ) try { Diagnose( result, skeleton, name ); } catch ( Exception e ) { Log.Warning( $"Apex: {name} diagnose failed: {e.Message}" ); }
 		return result;
 	}
@@ -280,6 +283,6 @@ static class Ragdoll
 			for ( int j = i + 1; j < parts.Count; j++ )
 				builder.AddCollisionExclusion( i, j );
 		builder.WithMass( totalMass );
-		Log.Info( $"Apex: {model} ragdoll with {parts.Count} bodies" );
+		Log.Trace( $"Apex: {model} ragdoll with {parts.Count} bodies" );
 	}
 }

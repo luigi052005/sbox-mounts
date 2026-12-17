@@ -4,7 +4,8 @@ using Apex.Formats;
 namespace Apex;
 
 /// <summary>Loads every model of one .rpak and converts them to a single s&amp;box model.</summary>
-sealed class ModelLoader( string pakPath ) : ResourceLoader<ApexMount>
+/// <summary>Loads the models of one pak (charms, legend skins), or, with a guid, one model out of a big shared pak (weapons in common.rpak).</summary>
+sealed class ModelLoader( string pakPath, ulong guid = 0 ) : ResourceLoader<ApexMount>
 {
 	protected override object Load()
 	{
@@ -21,9 +22,15 @@ sealed class ModelLoader( string pakPath ) : ResourceLoader<ApexMount>
 
 	object LoadCore()
 	{
+		bool single = guid != 0;
 		RPakFile pak;
-		try { pak = RPakFile.Parse( Host.FileSystem.ReadAllBytes( pakPath ) ); }
-		catch ( NotSupportedException ) { return null; } // patch paks: the edit stream is not decoded, the base pak is used instead
+		if ( single ) pak = Host.Paks.Pin( System.IO.Path.GetFileName( pakPath ) );
+		else
+		{
+			try { pak = RPakFile.Parse( Host.FileSystem.ReadAllBytes( pakPath ) ); }
+			catch ( NotSupportedException ) { return null; }
+		}
+		if ( pak is null ) return null; // patch paks: the edit stream is not decoded, the base pak is used instead
 		var opened = new Dictionary<string, StreamRandomAccess>();
 		var starpaks = new Dictionary<string, StarpakFile>();
 
@@ -50,10 +57,10 @@ sealed class ModelLoader( string pakPath ) : ResourceLoader<ApexMount>
 			ApexSkeleton skeleton = null;
 			int skeletons = 0;
 			// a skin pak holds the world model and the first-person viewmodel (its own arms): only the world model is shown, unless it is all there is
-			bool anyWorld = pak.Assets.Any( a => a.Type == "mdl_" && !SafeIsViewModel( pak, a ) );
+			bool anyWorld = !single && pak.Assets.Any( a => a.Type == "mdl_" && !SafeIsViewModel( pak, a ) );
 			foreach ( var asset in pak.Assets )
 			{
-				if ( asset.Type != "mdl_" ) continue;
+				if ( asset.Type != "mdl_" || (single && asset.Guid != guid) ) continue;
 				if ( anyWorld && SafeIsViewModel( pak, asset ) ) continue;
 				ModelMesh[] meshes;
 				try { meshes = ModelAsset.Read( pak, asset ).LoadMeshes( pak, Open ); }
@@ -80,7 +87,7 @@ sealed class ModelLoader( string pakPath ) : ResourceLoader<ApexMount>
 				}
 				if ( allMeshes.Count > firstMesh ) { skeleton = modelSkeleton; skeletons++; }
 			}
-			if ( allMeshes.Count > 0 ) return ModelConverter.Build( Path, allMeshes.ToArray(), allMaterials.ToArray(), skeletons == 1 && allMeshes.Any( m => m.BoneIds is not null ) ? skeleton : null );
+			if ( allMeshes.Count > 0 ) return ModelConverter.Build( Path, allMeshes.ToArray(), allMaterials.ToArray(), !single && skeletons == 1 && allMeshes.Any( m => m.BoneIds is not null ) ? skeleton : null );
 		}
 		finally
 		{

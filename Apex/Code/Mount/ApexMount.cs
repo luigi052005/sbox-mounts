@@ -1,4 +1,5 @@
 using System;
+using Apex.Formats;
 
 namespace Apex;
 
@@ -45,12 +46,59 @@ public sealed class ApexMount : BaseGameMount
 			context.Add( ResourceType.Model, $"models/legends/{stem.Substring( SkinPrefix.Length )}.rmdl", new ModelLoader( $"{PakDirectory}/{file}" ) );
 		}
 
+		AddSharedModels( context, "common.rpak" );
+
 		IsMounted = true;
 		return Task.CompletedTask;
 	}
 
+	/// <summary>Models that live in a big shared pak (weapons in common.rpak): one resource per model, found by the name stored in the asset header.</summary>
+	void AddSharedModels( MountContext context, string pakFile )
+	{
+		try
+		{
+			var pak = Paks.Pin( pakFile );
+			if ( pak is null ) return;
+			var body = pak.Body;
+			int count = 0;
+			var seen = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
+			foreach ( var asset in pak.Assets )
+			{
+				if ( asset.Type != "mdl_" ) continue;
+				var header = pak.GetHeader( asset );
+				if ( header.Length < 16 ) continue;
+				int at = pak.Resolve( new RPakPtr( BitConverter.ToUInt32( header.Slice( 8, 4 ) ), BitConverter.ToUInt32( header.Slice( 12, 4 ) ) ) );
+				if ( at < 0 ) continue;
+				int end = at;
+				while ( end < body.Length && end - at < 260 && body[end] != 0 ) end++;
+				var name = System.Text.Encoding.ASCII.GetString( body, at, end - at );
+				if ( !name.StartsWith( "mdl/weapons", StringComparison.OrdinalIgnoreCase ) ) continue;
+				// like the other mounts: everything is registered, and what is not meant for the spawn list is flagged
+				var file = name.Substring( name.LastIndexOf( '/' ) + 1 );
+				ResourceFlags flags = default;
+				if ( name.Contains( "/arms/", StringComparison.OrdinalIgnoreCase ) || file.StartsWith( "ptpov_", StringComparison.OrdinalIgnoreCase ) || file.Contains( "_v.", StringComparison.OrdinalIgnoreCase ) || file.Contains( "_v_", StringComparison.OrdinalIgnoreCase ) )
+					flags = ResourceFlags.DeveloperOnly; // first-person viewmodels carry the player's arms
+				else if ( IsEffect( name ) )
+					flags = ResourceFlags.Effect; // not solid, no physics: the sandbox gives these a handle
+				var path = "models/" + name.Substring( 4 ).ToLowerInvariant();
+				if ( !seen.Add( path ) ) continue;
+				context.Add( ResourceType.Model, path, new ModelLoader( $"{PakDirectory}/{pakFile}", asset.Guid ) { Flags = flags } );
+				count++;
+			}
+			Log.Trace( $"Apex: {count} weapon models from {pakFile}" );
+		}
+		catch ( Exception e ) { Log.Warning( $"Apex: could not list the weapon models of {pakFile}: {e.Message}" ); }
+	}
+
+	static bool IsEffect( string name ) =>
+		name.Contains( "shelleject", StringComparison.OrdinalIgnoreCase ) || name.Contains( "/bullets/", StringComparison.OrdinalIgnoreCase ) || name.Contains( "projectile", StringComparison.OrdinalIgnoreCase )
+		|| name.Contains( "exhaust", StringComparison.OrdinalIgnoreCase ) || name.Contains( "smear", StringComparison.OrdinalIgnoreCase ) || name.Contains( "swipe", StringComparison.OrdinalIgnoreCase )
+		|| name.Contains( "/fx_", StringComparison.OrdinalIgnoreCase );
+
 	protected override void Shutdown()
 	{
+		Paks?.Dispose();
+		MaterialBuilder.ClearCaches();
 		base.Shutdown();
 	}
 

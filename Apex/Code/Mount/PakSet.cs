@@ -17,6 +17,7 @@ sealed class PakSet( ApexMount mount )
 	readonly object gate = new();
 
 	bool built;
+	readonly HashSet<int> pinned = new();
 
 	// The index is built synchronously, on the first lookup that misses the model's own pak (a few seconds of work, once per session).
 	// It is deliberately not a background task: mount tasks run on a synchronization context that expires while a map loads, and a task
@@ -32,16 +33,50 @@ sealed class PakSet( ApexMount mount )
 		}
 	}
 
-	const string CacheFile = "apex/guid-index.bin";
-	const int CacheVersion = 1;
+	const string CacheFile = "sbox-mounts/apex-rpak-index.bin";
+	const int CacheVersion = 2;
 
-	void BuildIndex()
+	/// <summary>Drops every loaded pak and its file handle (the mount calls this on shutdown).</summary>
+	public void Dispose()
 	{
+		lock ( gate )
+		{
+			foreach ( var handle in open.Values ) handle.Dispose();
+			open.Clear();
+			loaded.Clear();
+			loadOrder.Clear();
+			pinned.Clear();
+			index.Clear();
+			built = false;
+		}
+	}
+
+	void EnsureNames()
+	{
+		if ( names.Length > 0 ) return;
 		var list = new List<string>();
 		foreach ( var file in mount.FileSystem.FindFile( ApexMount.PakDirectory, "*.rpak", false ) )
 			if ( !file.Contains( '(' ) ) list.Add( file );
 		list.Sort( StringComparer.Ordinal );
 		names = list.ToArray();
+	}
+
+	/// <summary>A big shared pak (common.rpak) that stays loaded for the whole session instead of being evicted like the pak cache's entries.</summary>
+	public RPakFile Pin( string fileName )
+	{
+		lock ( gate )
+		{
+			EnsureNames();
+			int at = Array.BinarySearch( names, fileName, StringComparer.Ordinal );
+			if ( at < 0 ) return null;
+			pinned.Add( at );
+			return Load( at );
+		}
+	}
+
+	void BuildIndex()
+	{
+		EnsureNames();
 
 		if ( TryReadCache() ) return;
 
@@ -68,10 +103,10 @@ sealed class PakSet( ApexMount mount )
 			if ( !FileSystem.Data.FileExists( CacheFile ) ) return false;
 			using var reader = new BinaryReader( FileSystem.Data.OpenRead( CacheFile ) );
 			if ( reader.ReadInt32() != CacheVersion || reader.ReadInt32() != names.Length ) return false;
-			foreach ( var name in names ) if ( reader.ReadString() != name ) return false;
+			foreach ( var name in names ) if ( reader.ReadString() != name || reader.ReadInt64() != mount.FileSystem.FileSize( $"{ApexMount.PakDirectory}/{name}" ) ) return false;
 			int count = reader.ReadInt32();
 			for ( int i = 0; i < count; i++ ) index[reader.ReadUInt64()] = reader.ReadInt32();
-			Log.Info( $"Apex: loaded the texture index from cache ({index.Count} entries)" );
+			Log.Trace( $"Apex: loaded the texture index from cache ({index.Count} entries)" );
 			return true;
 		}
 		catch ( Exception ) { index.Clear(); return false; }
@@ -81,11 +116,11 @@ sealed class PakSet( ApexMount mount )
 	{
 		try
 		{
-			FileSystem.Data.CreateDirectory( "apex" );
+			FileSystem.Data.CreateDirectory( "sbox-mounts" );
 			using var writer = new BinaryWriter( FileSystem.Data.OpenWrite( CacheFile ) );
 			writer.Write( CacheVersion );
 			writer.Write( names.Length );
-			foreach ( var name in names ) writer.Write( name );
+			foreach ( var name in names ) { writer.Write( name ); writer.Write( mount.FileSystem.FileSize( $"{ApexMount.PakDirectory}/{name}" ) ); }
 			writer.Write( index.Count );
 			foreach ( var pair in index ) { writer.Write( pair.Key ); writer.Write( pair.Value ); }
 		}
@@ -121,10 +156,11 @@ sealed class PakSet( ApexMount mount )
 				var pak = RPakFile.Open( access );
 				if ( pak.IsLazy ) { open[at] = access; access = null; }
 				loaded[at] = pak;
-				loadOrder.Enqueue( at );
+				if ( !pinned.Contains( at ) ) loadOrder.Enqueue( at );
 				while ( loadOrder.Count > 6 )
 				{
 					int old = loadOrder.Dequeue();
+					if ( pinned.Contains( old ) ) continue;
 					loaded.Remove( old );
 					if ( open.Remove( old, out var handle ) ) handle.Dispose();
 				}

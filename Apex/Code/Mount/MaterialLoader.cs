@@ -15,6 +15,9 @@ static class MaterialBuilder
 	const int MaxDimension = 1024;
 
 	// Materials and textures are shared between models (skins reuse the same eye, skin and gear materials), so they are built once.
+	/// <summary>Forgets the cached materials and textures; they belong to the session that created them.</summary>
+	public static void ClearCaches() { materials.Clear(); textures.Clear(); }
+
 	static readonly Dictionary<ulong, Material> materials = new();
 	static readonly Dictionary<(ulong, int[]), Texture> textures = new();
 

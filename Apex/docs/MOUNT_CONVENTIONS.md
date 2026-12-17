@@ -27,3 +27,18 @@ conventions. Only the game-file parsing is ours to invent.
 - Skeleton for a model with meshes: bone transforms in model space. Names must match what physics bodies reference (`AddBody(..., boneName)`).
 - Physics: `AddBody(mass, surface, bone).SetBindPose(world pose)`, joints child to parent, `WithMass(total)`. One part means a rigid prop, more than one means a ragdoll (`Prop.cs`).
 - Face Poser and morph sliders need real morph targets on the mesh.
+
+## Audit of the Apex mount against the other mounts (2026-12-17)
+Fixed:
+- Logging: the other mounts use `Log.Trace` for diagnostics and `Log.Warning` only for real failures (GoldSrc 0 `Info`, SourceEngine 2). Per-spawn diagnostics are now `Trace`.
+- `Shutdown`: GoldSrc clears its caches. Apex now disposes the pak cache and clears the static material/texture caches.
+- Index cache: Respawn code in SourceEngine keeps it under `sbox-mounts/` with a (name, size) signature per pak. Apex used its own folder and names only (stale after a game update).
+- `ResourceFlags`: helper models are registered and flagged (`DeveloperOnly` for viewmodels and arms, `Effect` for shell ejects, projectiles and smears), not dropped.
+- Physics: no hull on rigid models (see MOUNT_CONVENTIONS above and the memory note): the spawner adds the box collider itself.
+Open (reference code already exists in `SourceEngine/Code/Formats/Respawn/`, Titanfall 2 RPak v7):
+- Patch paks: `RPakFile.cs`/`RPakPatcher.cs` there load the newest pak of each family and rebuild pages through the patch stream. Apex v8 patches are skipped (stale content). Adapt the patcher.
+- Memory: `RespawnAssets.Extract` decompresses a pak once, copies out what materials/textures need and drops the pak. Apex keeps whole decoded paks (6 cached + common.rpak pinned).
+- Asset lookup by name: the `RPakFile.Guid(name)` hash maps a material name to its GUID. Apex looks materials up by an index scan.
+- Surfaces: other mounts set a physics surface (`WithSurface`) so impacts sound right. Apex sets none (strings like "flesh" exist in the studio data).
+- Metadata/hitboxes/attachments: GoldSrc and SourceEngine add them; Apex does not.
+- Model paths: Source/GoldSrc register the game's own path; Apex legends and charms use pak file names (their real paths would need every pak opened at mount).

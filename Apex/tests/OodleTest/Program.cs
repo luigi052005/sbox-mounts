@@ -1430,6 +1430,17 @@ if (args[0] == "--aseqnames")
     }
     Console.WriteLine($"{shown} of {total} match"); return 0;
 }
+if (args[0] == "--mdlnames")
+{
+    var pk = RPakFile.Open(new FileRA(args[1])); var body = pk.Body; string filter = args.Length > 2 ? args[2] : ""; int shown = 0, total = 0, max = args.Length > 3 ? int.Parse(args[3]) : 40;
+    foreach (var a in pk.Assets.Where(x => x.Type == "mdl_"))
+    {
+        total++; try {
+            int h = pk.Resolve(a.Head); var np = new RPakPtr(BitConverter.ToUInt32(body, h + 8), BitConverter.ToUInt32(body, h + 12)); int n = pk.Resolve(np); int e = n; while (body[e] != 0) e++;
+            var name = System.Text.Encoding.ASCII.GetString(body, n, e - n); if (name.Contains(filter, StringComparison.OrdinalIgnoreCase) && shown++ < max) Console.WriteLine($"{a.Guid:x} {name} data={(a.Data.Page == uint.MaxValue ? "none" : "page" + a.Data.Page)} starpak={(a.StarpakOffset == ulong.MaxValue ? "-" : "yes")}"); } catch { }
+    }
+    Console.WriteLine($"{shown} of {total} match"); return 0;
+}
 foreach (var path in args)
 {
     var p = RPakFile.Parse(File.ReadAllBytes(path));
