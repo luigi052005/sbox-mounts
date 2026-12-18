@@ -8,17 +8,21 @@ namespace Apex.Formats;
 public sealed class ModelMesh
 {
 	/// <summary>xyz per vertex, in the model's own space (units as stored: 1/1024 quantisation).</summary>
-	public float[] Positions { get; init; }
+	public float[] Positions { get; set; }
 	/// <summary>uv per vertex.</summary>
 	public float[] Uvs { get; init; }
 	/// <summary>Triangle list, 3 indices per triangle.</summary>
 	public ushort[] Indices { get; init; }
 	/// <summary>Vertex layout flags from the mesh entry (0x02005a42 for every mesh seen so far in simple models).</summary>
 	public uint Flags { get; init; }
+	/// <summary>Whether the positions were stored as raw floats (map pieces) rather than packed.</summary>
+	public bool FloatPositions { get; init; }
 	/// <summary>Upper 16 bits of the stride field of the mesh entry (meaning unknown; 1..0xc seen).</summary>
 	public int StrideExtra { get; init; }
 	/// <summary>Raw vertex records and their stride (kept so unknown attributes can be inspected).</summary>
 	public byte[] Raw { get; init; }
+	/// <summary>Set by the loader for a mesh whose material is a decal: the mesh lies flat on the surface it decorates, so it is lifted off it a little (z fighting).</summary>
+	public bool Decal { get; set; }
 	public int Stride { get; init; }
 	/// <summary>Extra blend records of the mesh: pairs of (weight, remapped bone id) as u16, referenced by the vertices' blend data. Null when the mesh has none.</summary>
 	public ushort[] Extras { get; init; }
@@ -411,7 +415,7 @@ public sealed class ModelAsset
 			{
 				int o = p + i * 20;
 				ok = BinaryPrimitives.ReadUInt16LittleEndian( s.Slice( o + 2 ) ) == i
-					&& BinaryPrimitives.ReadUInt32LittleEndian( s.Slice( o + 4 ) ) == 0
+					&& BinaryPrimitives.ReadUInt32LittleEndian( s.Slice( o + 4 ) ) < 16 // 0 for most meshes, a small flag on some (2 on the decal meshes of the skygarden lights)
 					&& BinaryPrimitives.ReadUInt16LittleEndian( s.Slice( o ) ) < 64
 					&& float.IsFinite( BitConverter.Int32BitsToSingle( BinaryPrimitives.ReadInt32LittleEndian( s.Slice( o + 8 ) ) ) )
 					&& float.IsFinite( BitConverter.Int32BitsToSingle( BinaryPrimitives.ReadInt32LittleEndian( s.Slice( o + 12 ) ) ) )
@@ -455,7 +459,125 @@ public sealed class ModelAsset
 	/// Decodes the vertex group. <paramref name="openStarpak"/> receives the starpak path as written in the pak and returns it,
 	/// or null when it is not available (the result is then null).
 	/// </summary>
+	/// <summary>The lower levels of detail (LOD 1, 2, ...) found after the vertex group in the same starpak block; filled by <see cref="LoadMeshes"/>.</summary>
+	public List<ModelMesh[]> Lods { get; } = new();
+
 	public ModelMesh[] LoadMeshes( RPakFile pak, Func<string, StarpakFile> openStarpak )
+	{
+		Lods.Clear();
+		var meshes = LoadMeshesRaw( pak, openStarpak );
+		if ( meshes is not null && meshes.Length > 0 )
+		{
+			int shift = OrientToHull( pak, meshes );
+			foreach ( var lod in Lods ) Rotate( lod, shift );
+		}
+		return meshes;
+	}
+
+	/// <summary>
+	/// Which of a vertex's three stored fields is x, y and z differs between model kinds (rigged characters keep their fields in (y, z, x) order, props in
+	/// (x, y, z)). The studio header carries the model's hull box in the real axes, so the cyclic order whose vertex box matches it best is the right one.
+	/// </summary>
+	int OrientToHull( RPakFile pak, ModelMesh[] meshes )
+	{
+		int at = _studioAt + 0x44;
+		if ( at + 24 > _studioEnd ) return 0;
+		var body = pak.Body;
+		if ( body is null ) return 0;
+		var hull = new float[6];
+		for ( int k = 0; k < 6; k++ ) hull[k] = BitConverter.ToSingle( body, at + k * 4 );
+		if ( hull.Any( v => !float.IsFinite( v ) ) || hull[3] - hull[0] < 1f && hull[4] - hull[1] < 1f && hull[5] - hull[2] < 1f ) return 0;
+
+		var lo = new float[] { float.MaxValue, float.MaxValue, float.MaxValue };
+		var hi = new float[] { float.MinValue, float.MinValue, float.MinValue };
+		foreach ( var mesh in meshes )
+			for ( int i = 0; i + 2 < mesh.Positions.Length; i += 3 )
+				for ( int k = 0; k < 3; k++ ) { var v = mesh.Positions[i + k]; if ( v < lo[k] ) lo[k] = v; if ( v > hi[k] ) hi[k] = v; }
+		if ( lo[0] == float.MaxValue ) return 0;
+
+		// candidate s: new axis k takes the current axis (k + s) % 3
+		float Error( int s )
+		{
+			float e = 0;
+			for ( int k = 0; k < 3; k++ ) e += MathF.Abs( lo[(k + s) % 3] - hull[k] ) + MathF.Abs( hi[(k + s) % 3] - hull[3 + k] );
+			return e;
+		}
+		int best = 0;
+		for ( int s = 1; s < 3; s++ ) if ( Error( s ) < Error( best ) ) best = s;
+		if ( best == 0 || Error( best ) > 0.8f * Error( 0 ) ) return 0;
+		Rotate( meshes, best );
+		return best;
+	}
+
+	/// <summary>Cyclic permutation of the three coordinates of every vertex: new axis k takes the old axis (k + shift) % 3.</summary>
+	static void Rotate( ModelMesh[] meshes, int shift )
+	{
+		if ( shift == 0 ) return;
+		foreach ( var mesh in meshes )
+		{
+			var pos = mesh.Positions;
+			for ( int i = 0; i + 2 < pos.Length; i += 3 )
+			{
+				float a = pos[i], b = pos[i + 1], c = pos[i + 2];
+				var src = new[] { a, b, c };
+				pos[i] = src[shift % 3]; pos[i + 1] = src[(1 + shift) % 3]; pos[i + 2] = src[(2 + shift) % 3];
+			}
+		}
+	}
+
+	/// <summary>
+	/// The compressed length after each 256 KiB chunk of a stream that starts at <paramref name="start"/>: every chunk has 2 header bytes and a 3 byte size field
+	/// (compressed size - 1), so the ends can be walked without decoding anything.
+	/// </summary>
+	static System.Collections.Generic.List<(long comp, int chunks)> WalkChunkEnds( ReadOnlySpan<byte> block, long start )
+	{
+		var ends = new System.Collections.Generic.List<(long comp, int chunks)>();
+		long at = start;
+		for ( int chunk = 1; at + 6 <= block.Length && chunk <= 64; chunk++ )
+		{
+			int b0 = block[(int)at], b1 = block[(int)at + 1];
+			if ( (b0 & 0xF) != 0xC || ((b0 >> 4) & 3) != 0 || ((b1 & 0x7F) is not (6 or 10 or 12)) ) break;
+			if ( ((b0 >> 6) & 1) != 0 ) break; // stored chunk: its length depends on the raw size, not walked
+			uint v = (uint)((block[(int)at + 2] << 16) | (block[(int)at + 3] << 8) | block[(int)at + 4]);
+			uint field = v & 0x3FFFF;
+			if ( field == 0x3FFFF ) { if ( (v >> 18) != 1 ) break; at += 2 + 4; }
+			else at += 2 + ((b1 >> 7) != 0 ? 6 : 3) + field + 1;
+			ends.Add( (at - start, chunk) );
+		}
+		return ends;
+	}
+
+	/// <summary>
+	/// A model's starpak block holds one stream per level of detail, back to back, each starting on a 16 byte boundary: the vertex group of LOD 0, then LOD 1, 2, ...
+	/// The studio blob lists their (compressed, raw) sizes next to each other like the first one, so each stream is found the way the first one is.
+	/// </summary>
+	void ReadLodStreams( byte[] block, System.Collections.Generic.List<(uint comp, uint raw)> candidates, int mainComp )
+	{
+		long start = (mainComp + 15L) & ~15L;
+		for ( int lod = 1; lod < 8 && start + 6 <= block.Length; lod++ )
+		{
+			var ends = WalkChunkEnds( block, start );
+			if ( ends.Count == 0 ) return;
+			var fits = candidates.FindAll( c => ends.Exists( e => e.comp == c.comp && c.raw > (e.chunks - 1) * 0x40000L && c.raw <= e.chunks * 0x40000L ) );
+			ModelMesh[] found = null;
+			byte[] lodBuffer = null;
+			uint foundComp = 0;
+			foreach ( var cand in fits )
+			{
+				var buf = new byte[cand.raw];
+				if ( !Apex.Oodle.Oodle.TryDecompress( block.AsSpan( (int)start ), buf, out _ ) || !LooksLikeVertexGroup( buf, _packedBounds ) ) continue;
+				found = ParseVertexGroup( buf, _packedBounds, keepEmptySlots: true );
+				lodBuffer = buf;
+				foundComp = cand.comp;
+				break;
+			}
+			if ( found is null ) return;
+			Lods.Add( found );
+			start = (start + foundComp + 15L) & ~15L;
+		}
+	}
+
+	ModelMesh[] LoadMeshesRaw( RPakFile pak, Func<string, StarpakFile> openStarpak )
 	{
 		int fileIndex = (int)(_starpakOffset & 0xFFF);
 		if ( fileIndex >= pak.StarpakRefs.Length ) throw new InvalidOperationException( "mdl_ has no regular starpak." );
@@ -469,7 +591,6 @@ public sealed class ModelAsset
 		// Small incompressible vertex groups are stored raw: the block already is the vertex group.
 		if ( block.Length >= 0x40 && LooksLikeVertexGroup( block, _packedBounds ) )
 		{
-			VertexGroup = block;
 			return ParseVertexGroup( block, _packedBounds );
 		}
 
@@ -488,22 +609,55 @@ public sealed class ModelAsset
 		}
 		if ( cands.Count == 0 ) throw new InvalidOperationException( "mdl_ stream sizes not found in the studio blob." );
 
-		byte[] vg = null;
-		// one scratch buffer for all the attempts (most candidates are not stream sizes at all)
-		uint maxRaw = 0;
-		foreach ( var cand in cands ) if ( cand.raw > maxRaw ) maxRaw = cand.raw;
-		var scratch = new byte[maxRaw];
-		for ( int c = cands.Count - 1; c >= 0 && vg == null; c-- )
+		// The stream states its own layout: every 256 KiB chunk starts with 2 header bytes and a 3 byte size field (compressed size - 1) followed by the data,
+		// so the compressed length after each chunk can be walked without decoding anything. The right number pair is the one whose compressed size lands
+		// on one of those ends and whose raw size fits that many chunks, which leaves one or two of the hundreds of pairs to try. If nothing matches
+		// (odd headers), the whole list is kept.
+		var allCands = cands;
+		var ends = WalkChunkEnds( block, 0 );
+		if ( ends.Count > 0 )
 		{
-			var buf = scratch.AsSpan( 0, (int)cands[c].raw );
-			if ( !Apex.Oodle.Oodle.TryDecompress( block, buf, out _ ) ) continue;
-			if ( !LooksLikeVertexGroup( buf, _packedBounds ) ) continue;
-			vg = buf.ToArray();
-			CompressedSize = (int)cands[c].comp;
-			RawSize = (int)cands[c].raw;
+			var exact = cands.FindAll( c => ends.Exists( e => e.comp == c.comp && c.raw > (e.chunks - 1) * 0x40000L && c.raw <= e.chunks * 0x40000L ) );
+			if ( exact.Count > 0 ) cands = exact;
+		}
+
+		byte[] vg = null;
+		// one scratch buffer for all the attempts (most candidates are not stream sizes at all); if the pruned list finds nothing, the whole list is tried
+		uint maxRaw = 0;
+		foreach ( var cand in allCands ) if ( cand.raw > maxRaw ) maxRaw = cand.raw;
+		var scratch = new byte[maxRaw];
+		for ( int pass = 0; pass < 2 && vg == null; pass++ )
+		{
+			var list = pass == 0 ? cands : allCands;
+			if ( pass == 1 && ReferenceEquals( list, cands ) ) break;
+			for ( int c = list.Count - 1; c >= 0 && vg == null; c-- )
+			{
+				var buf = scratch.AsSpan( 0, (int)list[c].raw );
+				if ( !Apex.Oodle.Oodle.TryDecompress( block, buf, out _ ) ) continue;
+				if ( !LooksLikeVertexGroup( buf, _packedBounds ) ) continue;
+				vg = buf.ToArray();
+				CompressedSize = (int)list[c].comp;
+				RawSize = (int)list[c].raw;
+			}
+		}
+		if ( vg == null )
+		{
+			// last resort (a few models in thousands): the compressed size is not stored next to the raw size, so every distinct plausible 32 bit value in
+			// the studio blob is tried as the raw size and the first that decodes into a vertex group wins
+			var tried = new System.Collections.Generic.HashSet<uint>();
+			var wide = new byte[1 << 22];
+			for ( int i = 0; i + 4 <= studio.Length && vg == null; i++ )
+			{
+				uint y = BinaryPrimitives.ReadUInt32LittleEndian( studio.Slice( i ) );
+				if ( y < 0x40 || y > wide.Length || y < block.Length / 4 || !tried.Add( y ) ) continue;
+				var buf = wide.AsSpan( 0, (int)y );
+				if ( !Apex.Oodle.Oodle.TryDecompress( block, buf, out _ ) || !LooksLikeVertexGroup( buf, _packedBounds ) ) continue;
+				vg = buf.ToArray();
+				RawSize = (int)y;
+			}
 		}
 		if ( vg == null ) throw new InvalidOperationException( "mdl_ vertex group failed to decompress." );
-		VertexGroup = vg;
+		if ( CompressedSize > 0 ) ReadLodStreams( block, allCands, CompressedSize );
 		return ParseVertexGroup( vg, _packedBounds );
 	}
 
@@ -512,6 +666,29 @@ public sealed class ModelAsset
 	{
 		try { return ApexSkeleton.Read( pak.Body.AsSpan( _studioAt, _studioEnd - _studioAt ) ); }
 		catch ( Exception ) { return null; }
+	}
+
+	/// <summary>
+	/// The distance at which each level of detail takes over (index 0 is the first level and always 0; unused levels are 0): eight floats (one per possible level) at the offset
+	/// stored in the u16 at +0xE4 of the studio header; the entry after the last level, when set, is the distance beyond which the model is not drawn at all. Null when the header has no such table. The unit is metres, judged from the values (a tree's last level
+	/// at 550, a rock cluster's at 60) against the models' sizes: in inches they would be shorter than the models themselves.
+	/// </summary>
+	public float[] ReadLodDistances( RPakFile pak )
+	{
+		var studio = pak.Body.AsSpan( _studioAt, _studioEnd - _studioAt );
+		if ( studio.Length < 0xE6 ) return null;
+		int at = BinaryPrimitives.ReadUInt16LittleEndian( studio.Slice( 0xE4 ) );
+		if ( at == 0 || at + 32 > studio.Length ) return null;
+		var distances = new float[8];
+		for ( int i = 0; i < 8; i++ ) distances[i] = BitConverter.Int32BitsToSingle( BinaryPrimitives.ReadInt32LittleEndian( studio.Slice( at + i * 4 ) ) );
+		return distances[0] == 0 && distances.All( d => float.IsFinite( d ) && d >= 0 ) ? distances : null;
+	}
+
+	/// <summary>The model's own collision geometry (<see cref="ApexModelCollision"/>), or null when its studio header has none.</summary>
+	public ApexModelCollision.Mesh? ReadCollision( RPakFile pak )
+	{
+		try { return ApexModelCollision.Read( pak.Body.AsSpan( _studioAt, _studioEnd - _studioAt ) ); }
+		catch ( ArgumentOutOfRangeException ) { return null; }
 	}
 
 	/// <summary>
@@ -606,8 +783,6 @@ public sealed class ModelAsset
 		return (attachments.ToArray(), hitboxes.ToArray());
 	}
 
-	/// <summary>The raw decoded vertex group (kept for skinning data).</summary>
-	public byte[] VertexGroup { get; private set; }
 
 	static bool LooksLikeVertexGroup( ReadOnlySpan<byte> vg, float[] pb )
 	{
@@ -623,16 +798,17 @@ public sealed class ModelAsset
 	/// at that offset, followed by its vertices at the next 16 byte boundary. Legend meshes carry extra data after the vertices
 	/// (unparsed), so the next mesh's start is taken from its own entry rather than from the end of the previous one.
 	/// </summary>
-	public static ModelMesh[] ParseVertexGroup( ReadOnlySpan<byte> vg, float[] packedBounds = null )
+	public static ModelMesh[] ParseVertexGroup( ReadOnlySpan<byte> vg, float[] packedBounds = null, bool keepEmptySlots = false )
 	{
 		if ( vg.Length < 0x40 ) throw new InvalidOperationException( "vertex group too small." );
-		int meshCount = (int)BinaryPrimitives.ReadUInt32LittleEndian( vg.Slice( 8 ) );
+		// the upper half of the field carries the LOD number in the vertex groups of the lower levels
+		int meshCount = (int)(BinaryPrimitives.ReadUInt32LittleEndian( vg.Slice( 8 ) ) & 0xFFFF);
 		// the mesh entries start at 0x0C + u32[3]: 0x10 in the common header (u32[3] = 4), 0x20 in the longer variant (0x03000200 / u32[3] = 0x14)
 		long eb = 0x0C + (long)BinaryPrimitives.ReadUInt32LittleEndian( vg.Slice( 12 ) );
 		if ( meshCount <= 0 || meshCount > 64 )
 			throw new NotSupportedException( $"unsupported vertex group (mesh count {meshCount})." );
 		// some groups start with empty placeholder entries (flags 0, no vertices, no stride): the real meshes follow them
-		while ( meshCount > 1 && eb + meshCount * 0x30 <= vg.Length && BinaryPrimitives.ReadUInt32LittleEndian( vg.Slice( (int)eb, 4 ) ) == 0
+		while ( !keepEmptySlots && meshCount > 1 && eb + meshCount * 0x30 <= vg.Length && BinaryPrimitives.ReadUInt32LittleEndian( vg.Slice( (int)eb, 4 ) ) == 0
 			&& BinaryPrimitives.ReadUInt32LittleEndian( vg.Slice( (int)eb + 8, 4 ) ) == 0 && BinaryPrimitives.ReadUInt16LittleEndian( vg.Slice( (int)eb + 12, 2 ) ) == 0 )
 			{ eb += 0x30; meshCount--; } // the placeholder is counted in the header's mesh count
 		try { return ParseVertexGroupAt( vg, packedBounds, meshCount, eb ); }
@@ -659,6 +835,12 @@ public sealed class ModelAsset
 		for ( int m = 0; m < meshCount; m++ )
 		{
 			var e = vg.Slice( (int)eb + m * 0x30, 0x30 );
+			// an empty slot (no vertices): the mesh is not drawn in this level of detail
+			if ( BinaryPrimitives.ReadUInt32LittleEndian( e.Slice( 8 ) ) == 0 )
+			{
+				meshes[m] = new ModelMesh { Positions = Array.Empty<float>(), Uvs = Array.Empty<float>(), Indices = Array.Empty<ushort>(), Raw = Array.Empty<byte>() };
+				continue;
+			}
 			// field [4] is an offset relative to its own position (entry + 0x10): where this mesh's index data starts
 			long cursor = eb + m * 0x30 + 0x10 + (long)BinaryPrimitives.ReadUInt32LittleEndian( e.Slice( 16 ) );
 			if ( cursor < eb + meshCount * 0x30 || cursor >= vg.Length ) throw new NotSupportedException( "mesh index offset out of range." );
@@ -681,6 +863,7 @@ public sealed class ModelAsset
 
 			var pos = new float[nv * 3];
 			var uv = new float[nv * 2];
+
 			// Some models (the map's own pieces, the vistas) store plain float32 positions in the same field order instead of the 64 bit pack.
 			// They are recognised by the floats all lying inside the model's own bounding box, which random packed bits practically never do.
 			bool floatPositions = packedBounds != null;
@@ -718,10 +901,14 @@ public sealed class ModelAsset
 					b = ((int)((q >> 21) & 0x1FFFFF) - 1048576) / 1024f;
 					c = ((int)(q >> 42) - 2097152) / 1024f;
 				}
-				pos[i * 3] = c; pos[i * 3 + 1] = a; pos[i * 3 + 2] = b;
+				// packed positions are stored in (y, z, x) field order; raw float positions (the map pieces) are already x, y, z with z up
+				if ( floatPositions ) { pos[i * 3] = a; pos[i * 3 + 1] = b; pos[i * 3 + 2] = c; }
+				else { pos[i * 3] = c; pos[i * 3 + 1] = a; pos[i * 3 + 2] = b; }
 				// uv: two f32. Layouts seen: 20/24/28/32 end with the uv (24 has no bone data, 32 has a vertex colour before the uv);
 				// 36 and 40 carry a second uv set after the first (uv at +20 resp. +24, no colour in 36, colour in 40).
 				int uvAt = stride == 36 ? 20 : stride == 40 ? 24 : stride - 8;
+				// the 0x...a42 family (packed position, packed normal, [colour when bit 0x10], uv) has no bone data; whatever follows the uv (wind, a second set) must not shift it
+				if ( (flags & 0xF) == 2 && (flags & 0x5000) == 0 && !floatPositions ) uvAt = 12 + ((flags & 0x10) != 0 ? 4 : 0);
 				if ( uvAt >= 12 )
 				{
 					uv[i * 2] = BitConverter.Int32BitsToSingle( BinaryPrimitives.ReadInt32LittleEndian( rec.Slice( uvAt ) ) );
@@ -736,7 +923,7 @@ public sealed class ModelAsset
 				extras = new ushort[exSize / 2];
 				for ( int i = 0; i < extras.Length; i++ ) extras[i] = BinaryPrimitives.ReadUInt16LittleEndian( vg.Slice( (int)exAt + i * 2 ) );
 			}
-			meshes[m] = new ModelMesh { Extras = extras, Positions = pos, Uvs = uv, Indices = indices, Flags = BinaryPrimitives.ReadUInt32LittleEndian( e ), StrideExtra = BinaryPrimitives.ReadUInt16LittleEndian( e.Slice( 14 ) ), Stride = stride, Raw = vg.Slice( (int)vs, nv * stride ).ToArray() };
+			meshes[m] = new ModelMesh { Extras = extras, Positions = pos, Uvs = uv, Indices = indices, Flags = BinaryPrimitives.ReadUInt32LittleEndian( e ), FloatPositions = floatPositions, StrideExtra = BinaryPrimitives.ReadUInt16LittleEndian( e.Slice( 14 ) ), Stride = stride, Raw = vg.Slice( (int)vs, nv * stride ).ToArray() };
 		}
 		return meshes;
 	}

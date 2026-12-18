@@ -12,15 +12,40 @@ public sealed class ApexMount : BaseGameMount
 	public const long AppId = 1172470;
 	public const string PakDirectory = "paks/Win64";
 
+	/// <summary>The collision geometry the game gives each rigid model that has any, by model name (positions and triangle indices in model space); the map bakes it into its prop collision.</summary>
+	internal System.Collections.Concurrent.ConcurrentDictionary<string, (Vector3[] Positions, int[] Indices)> CollisionGeometry { get; } = new();
+
 	public override string Ident => "apex";
 	public override string Title => "Apex Legends";
 	public override long? SteamAppId => AppId;
 
+	internal static ApexMount Instance { get; private set; }
 	internal BaseFileSystem FileSystem { get; private set; }
 	internal PakSet Paks { get; private set; }
 
+	readonly Dictionary<string, ApexMapData> mapData = new();
+	readonly Dictionary<string, HashSet<string>> mapModels = new();
+	readonly Dictionary<string, float> modelSizes = new( StringComparer.OrdinalIgnoreCase );
+
+	/// <summary>The longest side of a model's bounding box (0 when unknown), for the map's distance culling.</summary>
+	internal float ModelSize( string path ) => modelSizes.TryGetValue( path, out var size ) ? size : 0f;
+
+	/// <summary>The path a map's prop should load a model from: the map's own copy when its pak has one.</summary>
+	internal string MapModelPath( string map, string path ) => mapModels.TryGetValue( map, out var own ) && own.Contains( path ) ? $"maps/{map}/{path}" : path;
+
+	/// <summary>A map's static props, read once from its BSP and kept until the mount shuts down.</summary>
+	internal ApexMapData GetMapData( string map )
+	{
+		lock ( mapData )
+		{
+			if ( !mapData.TryGetValue( map, out var data ) ) mapData[map] = data = ApexMapData.Load( this, map );
+			return data;
+		}
+	}
+
 	protected override void Initialize( InitializeContext context )
 	{
+		Instance = this;
 		FileSystem = context.GetFileSystem( AppId );
 		IsInstalled = FileSystem is not null;
 		Paks = new PakSet( this );
@@ -55,8 +80,20 @@ public sealed class ApexMount : BaseGameMount
 		maps.Sort( StringComparer.Ordinal );
 		shared.AddRange( maps );
 		var registered = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
+		var sharedTimer = System.Diagnostics.Stopwatch.StartNew();
 		foreach ( var pakFile in shared ) AddSharedModels( context, pakFile, registered );
+		Log.Info( $"Apex: {shared.Count} paks, {registered.Count} spawnable and {mapRegistrations} map-prefixed model paths registered in {sharedTimer.Elapsed.TotalSeconds:0.0}s (reading the names {nameReadSeconds:0.0}s: {nameCacheHits} cached, {nameCacheMisses} decoded from the paks)" );
+		// (a map's own pak is also registered under maps/<map>/, which its props prefer: the plain path belongs to whichever pak came first)
 
+		// maps: every client_perm pak that has its client_temp companion holds a map's BSP lumps
+		foreach ( var file in FindFileNames( "mp_*_client_perm.rpak" ) )
+		{
+			var map = file.Substring( 0, file.Length - "_client_perm.rpak".Length );
+			if ( !FileSystem.FileExists( $"{PakDirectory}/{map}_client_temp.rpak" ) ) continue;
+			context.Add( ResourceType.Scene, $"maps/{map}.bsp", new ApexMapLoader( map ) );
+		}
+
+		Log.Info( $"Apex: maps and models registered, total {timer.Elapsed.TotalSeconds:0.0}s so far" );
 		Log.Info( $"Apex: mounted in {timer.Elapsed.TotalSeconds:0.0}s" );
 		IsMounted = true;
 		return Task.CompletedTask;
@@ -70,24 +107,26 @@ public sealed class ApexMount : BaseGameMount
 	/// </summary>
 	List<(ulong Guid, string Name, float Size)> ReadModelNames( string pakFile )
 	{
-		var cachePath = $"sbox-mounts/apex-models-{System.IO.Path.GetFileNameWithoutExtension( pakFile )}.bin";
+		var cacheKey = $"apex:model-names:{System.IO.Path.GetFileNameWithoutExtension( pakFile )}";
 		var signature = PakSignature( pakFile );
 		try
 		{
-			if ( Sandbox.FileSystem.Data is { } data && data.FileExists( cachePath ) )
+			if ( Sandbox.FileSystem.Cache.TryGet( cacheKey, out var bytes ) )
 			{
-				using var reader = new System.IO.BinaryReader( data.OpenRead( cachePath ) );
+				using var reader = new System.IO.BinaryReader( new System.IO.MemoryStream( bytes ) );
 				if ( reader.ReadString() == ModelNamesVersion && reader.ReadInt64() == signature )
 				{
 					int count = reader.ReadInt32();
 					var cached = new List<(ulong, string, float)>( count );
 					for ( int i = 0; i < count; i++ ) cached.Add( (reader.ReadUInt64(), reader.ReadString(), reader.ReadSingle()) );
+					nameCacheHits++;
 					return cached;
 				}
 			}
 		}
 		catch ( Exception e ) when ( e is System.IO.IOException or UnauthorizedAccessException or System.IO.EndOfStreamException ) { }
 
+		nameCacheMisses++;
 		var pak = IsPinnedPak( pakFile ) ? Paks.Pin( pakFile ) : Paks.Get( pakFile );
 		if ( pak is null ) return null;
 		var body = pak.Body;
@@ -110,15 +149,15 @@ public sealed class ApexMount : BaseGameMount
 
 		try
 		{
-			if ( Sandbox.FileSystem.Data is { } data )
+			using var stream = new System.IO.MemoryStream();
+			using ( var writer = new System.IO.BinaryWriter( stream, System.Text.Encoding.UTF8, leaveOpen: true ) )
 			{
-				data.CreateDirectory( "sbox-mounts" );
-				using var writer = new System.IO.BinaryWriter( data.OpenWrite( cachePath ) );
 				writer.Write( ModelNamesVersion );
 				writer.Write( signature );
 				writer.Write( names.Count );
 				foreach ( var (guid, name, size) in names ) { writer.Write( guid ); writer.Write( name ); writer.Write( size ); }
 			}
+			Sandbox.FileSystem.Cache.Set( cacheKey, stream.ToArray() );
 		}
 		catch ( Exception e ) when ( e is System.IO.IOException or UnauthorizedAccessException ) { Log.Trace( $"Apex: model names of {pakFile} were not cached: {e.Message}" ); }
 		return names;
@@ -136,11 +175,20 @@ public sealed class ApexMount : BaseGameMount
 	internal static bool IsPinnedPak( string pakFile ) => pakFile.Equals( "common.rpak", StringComparison.OrdinalIgnoreCase ) || pakFile.Equals( "common_mp.rpak", StringComparison.OrdinalIgnoreCase );
 
 	/// <summary>Models that live in a big shared pak or a map pak: one resource per model at the game's own path, found by the name stored in the asset header.</summary>
+	long mapRegistrations;
+	int nameCacheHits, nameCacheMisses;
+	double nameReadSeconds;
+
 	void AddSharedModels( MountContext context, string pakFile, HashSet<string> registered )
 	{
+		var stem = System.IO.Path.GetFileNameWithoutExtension( pakFile );
+		var ownMap = stem.StartsWith( "mp_", StringComparison.OrdinalIgnoreCase ) ? stem : null;
+		if ( ownMap is not null ) mapModels[ownMap] = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
 		try
 		{
+			var readTimer = System.Diagnostics.Stopwatch.StartNew();
 			var names = ReadModelNames( pakFile );
+			nameReadSeconds += readTimer.Elapsed.TotalSeconds;
 			if ( names is null ) return;
 			int count = 0;
 			foreach ( var (guid, name, size) in names )
@@ -148,6 +196,13 @@ public sealed class ApexMount : BaseGameMount
 				// "mdl/..." is the game's model tree; "mdl_derived/loading_mdl/..." are the loading screens' own copies
 				if ( !name.StartsWith( "mdl/", StringComparison.OrdinalIgnoreCase ) ) continue;
 				var path = "models/" + name.Substring( 4 ).ToLowerInvariant();
+				modelSizes.TryAdd( path, size );
+				if ( ownMap is not null )
+				{
+					context.Add( ResourceType.Model, $"maps/{ownMap}/{path}", new ModelLoader( $"{PakDirectory}/{pakFile}", guid ) { Flags = ResourceFlags.DeveloperOnly } );
+					mapModels[ownMap].Add( path );
+					mapRegistrations++;
+				}
 				if ( !registered.Add( path ) ) continue;
 				// like the other mounts: everything is registered, and what is not meant for the spawn list is flagged
 				var file = name.Substring( name.LastIndexOf( '/' ) + 1 );
@@ -181,7 +236,9 @@ public sealed class ApexMount : BaseGameMount
 
 	protected override void Shutdown()
 	{
+		if ( Instance == this ) Instance = null;
 		Paks?.Dispose();
+		lock ( mapData ) mapData.Clear();
 		MaterialBuilder.ClearCaches();
 		base.Shutdown();
 	}

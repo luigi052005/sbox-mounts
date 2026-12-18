@@ -152,16 +152,27 @@ static class ModelConverter
 		_ => "default"
 	};
 
-	public static Model Build( string name, ModelMesh[] meshes, Material[] materials = null, ApexSkeleton skeleton = null, ModelAsset.ApexAttachment[] attachments = null, ModelAsset.ApexHitbox[] hitboxes = null, string surfaceProperty = null )
+	/// <summary>
+	/// The engine picks a level of detail by a metric, 50 over the pixel width of a one unit wide object, which depends on the view. The game's
+	/// distances (in metres) are converted for a 1920 pixel wide view with a 90 degree field of view; the engine's own level scale adjusts from there.
+	/// The engine measures to an object's centre, so the model's bounding sphere radius is added: standing at the wall of a huge model is not far from it.
+	/// </summary>
+	static float LodMetric( float metres, float radius ) => 100f * MathF.Tan( MathF.PI / 4f ) * (metres * 39.3701f + radius) / 1920f;
+
+	public static Model Build( string name, ModelMesh[] meshes, Material[] materials = null, ApexSkeleton skeleton = null, ModelAsset.ApexAttachment[] attachments = null, ModelAsset.ApexHitbox[] hitboxes = null, string surfaceProperty = null, ModelMesh[][] lods = null, float[] lodDistances = null )
 	{
 		var surface = SurfaceName( surfaceProperty );
 		var builder = Model.Builder.WithName( name ).WithSurface( surface );
 		BBox? total = null;
 
 		var driver = skeleton is not null ? Ragdoll.Drivers( skeleton ) : null;
-		for ( int m = 0; m < meshes.Length; m++ )
+		// one set of meshes per level of detail; the slots of the lower levels line up with the slots of LOD 0 (same materials), an empty one means the mesh is not drawn
+		void AddSet( ModelMesh[] set, int lod )
 		{
-			var source = meshes[m];
+		for ( int m = 0; m < set.Length; m++ )
+		{
+			var source = set[m];
+			if ( source is null || source.VertexCount == 0 ) continue;
 			if ( driver is not null && source.BoneIds is not null ) source.RemapBones( driver );
 			var normals = source.ComputeNormals();
 			var tangents = source.ComputeTangents( normals );
@@ -172,6 +183,8 @@ static class ModelConverter
 			{
 				var p = new Vector3( source.Positions[i * 3], source.Positions[i * 3 + 1], source.Positions[i * 3 + 2] );
 				var n = new Vector3( normals[i * 3], normals[i * 3 + 1], normals[i * 3 + 2] );
+				// a decal lies exactly on its surface and would z fight with it (the game biases its depth): lift it off along its normals
+				if ( source.Decal ) p += n * 0.12f;
 				var tan = new Vector4( tangents[i * 4], tangents[i * 4 + 1], tangents[i * 4 + 2], tangents[i * 4 + 3] );
 				var uv = new Vector2( source.Uvs[i * 2], source.Uvs[i * 2 + 1] );
 				vertices.Add( new ApexVertex( p, n, tan, uv ) );
@@ -201,8 +214,35 @@ static class ModelConverter
 			mesh.CreateIndexBuffer( indices.Count, indices );
 			var bounds = BBox.FromPoints( vertices.Select( v => v.Position ) );
 			mesh.Bounds = bounds;
-			total = total is { } t ? t.AddBBox( bounds ) : bounds;
-			builder.AddMesh( mesh );
+			if ( lod == 0 ) total = total is { } t ? t.AddBBox( bounds ) : bounds;
+			builder.AddMesh( mesh, lod );
+		}
+		}
+
+		AddSet( meshes, 0 );
+		if ( total is { } lodBounds )
+		{
+			float radius = lodBounds.Size.Length * 0.5f;
+			int lodCount = lods?.Length ?? 0;
+			for ( int l = 0; l < lodCount && l + 1 < 8; l++ )
+			{
+				// a level the game gives no distance (a table that is missing or short) takes over right after the one before it
+				float metres = lodDistances is not null && lodDistances[l + 1] > 0 ? lodDistances[l + 1] : (l > 0 && lodDistances is not null ? lodDistances[l] : 0f);
+				builder.WithLodDistance( l + 1, LodMetric( metres, radius ) );
+				AddSet( lods[l], l + 1 );
+			}
+
+			// the entry after the last level is where the model is no longer drawn (grass, small clutter): a level without triangles
+			int vanish = lodCount + 1;
+			if ( lodDistances is not null && vanish < 8 && lodDistances[vanish] > 0 && meshes.Length > 0 )
+			{
+				builder.WithLodDistance( vanish, LodMetric( lodDistances[vanish], radius ) );
+				var empty = new Mesh( Material.Create( $"{name}/vanished.vmat", "simple_color" ) );
+				empty.CreateVertexBuffer( 3, new List<Vertex> { new( Vector3.Zero, Vector3.Up, Vector3.Forward, Vector4.Zero ), new( Vector3.Zero, Vector3.Up, Vector3.Forward, Vector4.Zero ), new( Vector3.Zero, Vector3.Up, Vector3.Forward, Vector4.Zero ) } );
+				empty.CreateIndexBuffer( 3, new List<int> { 0, 1, 2 } );
+				empty.Bounds = BBox.FromPositionAndSize( Vector3.Zero, 1f );
+				builder.AddMesh( empty, vanish );
+			}
 		}
 
 		if ( skeleton is not null )

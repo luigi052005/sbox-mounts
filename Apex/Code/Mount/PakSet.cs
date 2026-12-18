@@ -32,7 +32,8 @@ sealed class PakSet( ApexMount mount )
 		}
 	}
 
-	const string CacheFile = "sbox-mounts/apex-rpak-index.bin";
+	/// <summary>The index lives in the engine's cache store, like the other mounts' indexes: <c>FileSystem.Data</c> belongs to whichever game is running, which at mount time is the menu's.</summary>
+	const string CacheKey = "apex:rpak-index";
 	const int CacheVersion = 2;
 
 	/// <summary>Drops every loaded pak and its file handle (the mount calls this on shutdown).</summary>
@@ -109,8 +110,8 @@ sealed class PakSet( ApexMount mount )
 	{
 		try
 		{
-			if ( !FileSystem.Data.FileExists( CacheFile ) ) return false;
-			using var reader = new BinaryReader( FileSystem.Data.OpenRead( CacheFile ) );
+			if ( !FileSystem.Cache.TryGet( CacheKey, out var bytes ) ) return false;
+			using var reader = new BinaryReader( new MemoryStream( bytes ) );
 			if ( reader.ReadInt32() != CacheVersion || reader.ReadInt32() != names.Length ) return false;
 			foreach ( var name in names ) if ( reader.ReadString() != name || reader.ReadInt64() != mount.PakSignature( name ) ) return false;
 			int count = reader.ReadInt32();
@@ -125,13 +126,15 @@ sealed class PakSet( ApexMount mount )
 	{
 		try
 		{
-			FileSystem.Data.CreateDirectory( "sbox-mounts" );
-			using var writer = new BinaryWriter( FileSystem.Data.OpenWrite( CacheFile ) );
+			using var stream = new MemoryStream();
+			using var writer = new BinaryWriter( stream );
 			writer.Write( CacheVersion );
 			writer.Write( names.Length );
 			foreach ( var name in names ) { writer.Write( name ); writer.Write( mount.PakSignature( name ) ); }
 			writer.Write( index.Count );
 			foreach ( var pair in index ) { writer.Write( pair.Key ); writer.Write( pair.Value ); }
+			writer.Flush();
+			FileSystem.Cache.Set( CacheKey, stream.ToArray() );
 		}
 		catch ( Exception e ) { Log.Warning( $"Apex: could not cache the texture index: {e.Message}" ); }
 	}

@@ -27,6 +27,17 @@ public struct Standard : ISurface
 	[Srgb] Texture2D Specular;
 	[Srgb] Texture2D Emissive;
 	Texture2D Normal;
+	[Srgb] Texture2D Color2;
+	Texture2D Normal2;
+	bool UseBlend;
+	Texture2D Detail2;
+	[Srgb] Texture2D Tint2;
+	bool UseDetail2;
+	Texture2D Opacity;
+	bool UseOpacity;
+	[Srgb] Texture2D Tint;
+	bool UseTint;
+	float4 BlendUv = float4( 1, 1, 0, 0 );
 	Texture2D Gloss;
 	Texture2D Occlusion;
 	bool UseSpecular;
@@ -42,10 +53,23 @@ public struct Standard : ISurface
 	public void Evaluate( SurfaceInput<Varyings> i, inout SurfaceOutput o )
 	{
 		float4 sampled = i.Sample( Color, i.Uv ) * MainColor;
-		float3 diffuse = sampled.rgb * i.VertexTint.rgb;
+		// terrain and 'bm' materials mix two layers by the vertex alpha (the vertex colour is not a tint there)
+		float blendWeight = UseBlend ? saturate( i.VertexTint.a ) : 1;
+		if ( UseBlend )
+		{
+			float2 uv2 = i.Uv * BlendUv.xy;
+			// the second layer is a colour albedo, or a grey detail (neutral at sRGB 128) coloured by its own map
+			float4 second = UseDetail2
+				? float4( i.Sample( Tint2, uv2 ).rgb * (pow( i.Sample( Detail2, uv2 ).r, 2.2 ) / 0.214), 1 )
+				: i.Sample( Color2, uv2 ) * MainColor;
+			sampled = lerp( sampled, second, blendWeight );
+		}
+		// the grey detail map is neutral at sRGB 128 (linear 0.214); the colour map supplies the hue
+		if ( UseTint ) sampled.rgb = i.Sample( Tint, i.Uv ).rgb * (sampled.rgb / 0.214);
+		float3 diffuse = sampled.rgb * (UseBlend ? float3( 1, 1, 1 ) : i.VertexTint.rgb);
 		o.Albedo = diffuse;
 		// the albedo's alpha is real opacity for the block formats that have one (hair, glass, eye shadow)
-		o.Opacity = (AlphaTest || Translucent) ? sampled.a * i.VertexTint.a : 1;
+		o.Opacity = (AlphaTest || Translucent) && !UseBlend ? sampled.a * i.VertexTint.a * (UseOpacity ? i.Sample( Opacity, i.Uv ).r : 1) : 1;
 		o.AlphaTestReference = 0.5;
 		o.Metalness = 0;
 		o.Roughness = Roughness;
@@ -69,6 +93,7 @@ public struct Standard : ISurface
 		if ( UseNormal )
 		{
 			float2 rg = i.Sample( Normal, i.Uv ).rg;
+			if ( UseBlend ) rg = lerp( rg, i.Sample( Normal2, i.Uv * BlendUv.xy ).rg, blendWeight );
 			if ( FlipNormalY ) rg.y = 1 - rg.y;
 			o.Normal = i.ToWorld( ComputeNormalFromRGTexture( rg ) );
 		}
