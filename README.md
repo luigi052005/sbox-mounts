@@ -78,7 +78,7 @@ Games are ordered within each engine by the share of applicable features support
 
 | Game | Ident | Maps | NPCs | Weapons | Models | Anims | Sounds | Materials |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| [Apex Legends](https://store.steampowered.com/app/1172470) | `apex` | ⚠️ | ❌ | ⚠️ | ⚠️ | ❌ | ❌ | ⚠️ |
+| [Apex Legends](https://store.steampowered.com/app/1172470) | `apex` | ⚠️ | ❌ | ❌ | ⚠️ | ❌ | ❌ | ⚠️ |
 
 ### Phoenix
 
